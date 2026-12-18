@@ -1,0 +1,3 @@
+*.exe
+_moteur_temporaire_RefMatch/
+__pycache__/
