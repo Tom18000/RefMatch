@@ -28,6 +28,10 @@ from collections import defaultdict
 # --------------------------------------------------------------------------
 MAX_PDF_BYTES = 50 * 1024 * 1024      # PDF plus gros : ignoré (protection mémoire)
 MAX_FEC_BYTES = 300 * 1024 * 1024
+MAX_PIXELS = 60_000_000                # image plus grande : ignorée (protection mémoire)
+IMG_EXT = (".jpg", ".jpeg", ".png", ".tif", ".tiff", ".bmp", ".webp")
+PIECE_EXT = (".pdf",) + IMG_EXT
+SKIP_PREFIX = ("rapport_", "journal_", "controle_", "annule_", "diagnostic_", "refmatch", "regroupe_")
 RESERVED = {"CON", "PRN", "AUX", "NUL"} | {"COM%d" % i for i in range(1, 10)} | {"LPT%d" % i for i in range(1, 10)}
 NET_MODULES = ("socket", "_socket", "ssl", "_ssl", "select", "selectors", "asyncio", "http", "urllib.request",
                "ftplib", "smtplib", "poplib", "imaplib", "nntplib", "telnetlib", "xmlrpc", "webbrowser")
@@ -82,7 +86,7 @@ def _check(event, args):
             raise SecurityBlock("écriture hors du dossier refusée : %s" % path)
     elif event == "os.startfile":
         path = args[0]
-        ok = _real(path) == _GUARD["folder"] or (in_folder(path) and str(path).lower().endswith((".pdf", ".csv")))
+        ok = _real(path) == _GUARD["folder"] or (in_folder(path) and str(path).lower().endswith(PIECE_EXT + (".csv",)))
         if not ok or (len(args) > 1 and args[1] not in (None, "", "open")):
             raise SecurityBlock("ouverture refusée : %s" % path)
     elif event in ("os.rename", "os.replace"):
@@ -102,7 +106,9 @@ def install_guards(folder):
     # charge les bibliothèques de lecture avant le verrou (elles importent des modules
     # système au démarrage) ; ensuite, plus aucun module réseau ne peut être chargé
     for mod in ("pypdf", "pypdfium2", "PIL.Image", "PIL.ImageDraw", "PIL.PngImagePlugin", "tesserocr",
-                "tkinter", "tkinter.ttk", "tkinter.messagebox", "queue", "threading", "base64", "io"):
+                "PIL.ImageOps", "PIL.ImageFilter", "PIL.ImageChops", "PIL.ImageEnhance", "PIL.PdfImagePlugin",
+                "PIL.JpegImagePlugin", "PIL.TiffImagePlugin", "PIL.BmpImagePlugin", "PIL.WebPImagePlugin",
+                "itertools", "tkinter", "tkinter.ttk", "tkinter.messagebox", "queue", "threading", "base64", "io"):
         try:
             __import__(mod)
         except Exception:
@@ -110,6 +116,7 @@ def install_guards(folder):
     try:
         import PIL.Image
         PIL.Image.preinit()
+        PIL.Image.init()          # tous les formats d'image chargés avant le verrou
     except Exception:
         pass
     loaded = [m for m in NET_MODULES if m in sys.modules]
@@ -156,7 +163,7 @@ def csv_safe(v):
     return "'" + v if v[:1] in ("=", "+", "-", "@", "\t", "\r") else v
 
 APP = "RefMatch"
-VERSION = "2.1"
+VERSION = "2.2"
 
 # --------------------------------------------------------------------------
 # Configuration
@@ -215,7 +222,10 @@ def norm(s):
 
 STOP = {"sas", "sarl", "sa", "eurl", "sasu", "sci", "snc", "ste", "societe", "the", "les",
         "des", "and", "et", "de", "du", "la", "le", "fr", "france", "facture", "fact", "fac",
-        "avoir", "ltd", "inc", "gmbh", "group", "groupe", "cie", "client", "fournisseur"}
+        "avoir", "ltd", "inc", "gmbh", "group", "groupe", "cie", "client", "fournisseur",
+        # mots imprimés sur tous les tickets : ne disent rien du tiers
+        "total", "montant", "ticket", "carte", "bancaire", "debit", "credit", "eur", "euro", "euros",
+        "tva", "ttc", "net", "payer", "merci", "caisse", "conserver", "reel", "especes", "paiement"}
 
 
 LEGAL = {"sas", "sarl", "sa", "eurl", "sasu", "sci", "snc"}
@@ -266,10 +276,71 @@ def amounts_in(text):
     return out
 
 
+# Confusions typiques de l'OCR sur les tickets thermiques (impression par points)
+_FUZZ_AMT = {"O": "0", "o": "0", "D": "0", "Q": "0", "S": "5", "s": "5", "B": "8", "l": "1", "I": "1",
+             "|": "1", "i": "1", "Z": "2", "z": "2", "g": "9"}
+_FUZZ_DATE = {"0": "06", "6": "60", "8": "8", "G": "06", "O": "0", "o": "0", "D": "0", "Q": "0", "S": "5",
+              "s": "5", "B": "8", "l": "1", "I": "1", "|": "1", "i": "1", "Z": "2", "z": "2", "?": "7", "C": "0", "c": "0"}
+
+
+def amounts_fuzzy(text):
+    """Montants relus en corrigeant les confusions lettre/chiffre (« S3.,03 » -> 53,03)."""
+    out = set()
+    for tok in re.findall(r"[0-9OoDQSsBlI|iZzg][0-9OoDQSsBlI|iZzg .,\u00a0]{0,12}[.,][ ]?[0-9OoDQSsBlI|iZzg]{2}(?![0-9])", text):
+        if not re.search(r"\d", tok):
+            continue
+        t = "".join(_FUZZ_AMT.get(c, c) for c in tok)
+        t = re.sub(r"[.,]\s*[.,]", ",", t)          # « 3.,03 »
+        t = re.sub(r"([.,]) (\d{2})$", r"\1\2", t)
+        out |= amounts_in(t)
+    return out
+
+
+def dates_fuzzy(text):
+    """Dates jj/mm/aa(aa) relues avec les confusions 0/6/G de l'impression thermique."""
+    import itertools
+    out = set()
+    pat = r"(?<![0-9A-Za-z])([0-9GOoDQSsBlI|iZz?Cc]{2}) ?[/.\-] ?([0-9GOoDQSsBlI|iZz?Cc]{2}) ?[/.\-] ?([0-9GOoDQSsBlI|iZz?Cc]{2}(?:[0-9GOoDQSsBlI|iZz?Cc]{2})?)(?![0-9])"
+    for d, m, y in re.findall(pat, text):
+        raw = d + m + y
+        if sum(c.isdigit() for c in raw) < len(raw) - 3:
+            continue
+        opts = [_FUZZ_DATE.get(c, c) for c in raw]
+        if any(not o.isdigit() for o in opts):
+            continue
+        n = 1
+        for o in opts:
+            n *= len(o)
+        if n > 64:
+            continue
+        for combo in itertools.product(*opts):
+            c = "".join(combo)
+            x = _mk(c[4:], c[2:4], c[0:2])
+            if x and 2000 <= x.year <= 2100:
+                out.add(x)
+    return out
+
+
+KEY_RE = re.compile(r"total|montant|net a payer|a payer|ttc|\bcb\b|carte|debit|\bdu\b|reste|regle|paye|especes|somme")
+RECEIPT_RE = re.compile(r"\bticket\b|\bcb\b|carte bancaire|\bcaisse\b|addition|couverts|\bpompe\b|carburant|"
+                        r"especes|a conserver|montant reel|\ba payer\b|\brecu\b")
+
+
+def key_amounts(text):
+    """Montants situés sur une ligne « TOTAL / MONTANT / NET A PAYER / CB… » ou juste en dessous."""
+    out = set()
+    lines = [l for l in text.splitlines() if l.strip()]
+    for i, line in enumerate(lines):
+        if KEY_RE.search(norm(line)):
+            for l in lines[i:i + 2]:
+                out |= amounts_in(l) | amounts_fuzzy(l)
+    return out
+
+
 MONTHS = {"janvier": 1, "janv": 1, "jan": 1, "fevrier": 2, "fevr": 2, "fev": 2, "feb": 2,
           "february": 2, "mars": 3, "mar": 3, "march": 3, "avril": 4, "avr": 4, "apr": 4,
           "april": 4, "mai": 5, "may": 5, "juin": 6, "jun": 6, "june": 6, "juillet": 7,
-          "juil": 7, "jul": 7, "july": 7, "aout": 8, "aug": 8, "august": 8, "septembre": 9,
+          "juil": 7, "juill": 7, "jul": 7, "july": 7, "aout": 8, "aou": 8, "aug": 8, "august": 8, "septembre": 9,
           "sept": 9, "sep": 9, "september": 9, "octobre": 10, "oct": 10, "october": 10,
           "novembre": 11, "nov": 11, "november": 11, "decembre": 12, "dec": 12, "december": 12,
           "january": 1}
@@ -410,17 +481,75 @@ def ocr_available():
         return False
 
 
-def ocr_pdf(path):
-    """Retourne (texte, mots positionnés). Positions en fraction de page (0..1)."""
-    import pypdfium2 as pdfium
+def load_images(path, max_pages=5):
+    """Pages d'un PDF scanné ou d'une photo, en niveaux de gris (en couleur, Tesseract saute des colonnes)."""
+    from PIL import Image, ImageOps
+    if path.lower().endswith(IMG_EXT):
+        with Image.open(path) as im:
+            if im.width * im.height > MAX_PIXELS:
+                raise ValueError("image trop grande")
+            im = ImageOps.exif_transpose(im)          # photo de téléphone prise de travers
+            imgs = [im.convert("L")]
+    else:
+        import pypdfium2 as pdfium
+        pdf = pdfium.PdfDocument(path)
+        try:
+            imgs = []
+            for i in range(min(len(pdf), max_pages)):
+                w, h = pdf[i].get_size()
+                # 300 dpi, plafonné : une photo de ticket collée dans un PDF peut faire 2 m de haut
+                scale = min(300 / 72, 3600 / max(w, h, 1))
+                imgs.append(pdf[i].render(scale=scale).to_pil().convert("L"))
+        finally:
+            pdf.close()
+    out = []
+    for im in imgs:
+        if max(im.size) > 3600:
+            k = 3600 / max(im.size)
+            im = im.resize((int(im.width * k), int(im.height * k)), Image.LANCZOS)
+        out.append(im)
+    return out
+
+
+def _tess(img, psm):
     import tesserocr
-    pdf = pdfium.PdfDocument(path)
-    # niveaux de gris : en couleur, Tesseract saute les colonnes de montants
-    images = [pdf[i].render(scale=300 / 72).to_pil().convert("L") for i in range(min(len(pdf), 5))]
-    pdf.close()
+    with tesserocr.PyTessBaseAPI(path=bundled_tessdata(), lang="fra", psm=psm) as api:
+        api.SetImage(img)
+        return api.GetUTF8Text()
+
+
+def _ticket_variants(img):
+    """Versions retouchées d'une photo de ticket : agrandie, contrastée, adoucie (points d'impression
+    thermique), binarisée. L'OCR de chaque version est cumulé."""
+    from PIL import Image, ImageFilter, ImageOps
+    import tesserocr
+    P = tesserocr.PSM
+    for H in (1800, 2600):
+        k = H / max(img.size)
+        b = img if abs(k - 1) < 0.1 else img.resize((max(1, int(img.width * k)), max(1, int(img.height * k))), Image.LANCZOS)
+        ac = ImageOps.autocontrast(b, cutoff=2)
+        blur = ImageOps.autocontrast(b.filter(ImageFilter.GaussianBlur(H / 1500)), cutoff=2)
+        blurbin = blur.point(lambda v: 255 if v > 140 else 0)
+        if H == 1800:
+            yield ac, P.AUTO
+            yield blur, P.SINGLE_BLOCK
+            yield blurbin, P.SINGLE_BLOCK
+            yield b, P.SPARSE_TEXT
+        else:
+            yield b, P.SINGLE_BLOCK
+            yield blurbin, P.AUTO
+            yield blurbin, P.SPARSE_TEXT
+            yield ImageOps.autocontrast(b.filter(ImageFilter.MinFilter(3)), cutoff=2), P.AUTO
+
+
+def ocr_images(images, wanted=None):
+    """OCR local (Tesseract intégré). Retourne (texte, mots positionnés en fraction de page).
+    wanted = {montant: {dates}} attendus du FEC : si la lecture standard ne trouve aucun couple
+    montant + date d'une écriture (ticket thermique, photo), des passes renforcées sont ajoutées."""
+    import tesserocr
     texts, words = [], []
-    # trois passes, textes cumulés : l'OCR peut varier d'un PC à l'autre
     bw = [img.point(lambda v: 255 if v > 170 else 0) for img in images]
+    # trois passes standard, textes cumulés : l'OCR peut varier d'un PC à l'autre
     for k, (psm, imgs) in enumerate(((tesserocr.PSM.AUTO, images), (tesserocr.PSM.SPARSE_TEXT, images),
                                      (tesserocr.PSM.AUTO, bw))):
         with tesserocr.PyTessBaseAPI(path=bundled_tessdata(), lang="fra", psm=psm) as api:
@@ -439,7 +568,26 @@ def ocr_pdf(path):
                         continue
                     if t and t.strip():
                         words.append((pno, x0 / W, y0 / H, x1 / W, y1 / H, t.strip()))
+    if wanted is not None:
+        def found():
+            txt = "\n".join(texts)
+            amts = (amounts_in(txt) | amounts_fuzzy(txt)) & set(wanted)
+            if not amts:
+                return False
+            dates = dates_in(txt) | dates_fuzzy(txt)
+            return any(wanted[a] & dates for a in amts)
+        for img in images[:2]:
+            if found():
+                break
+            for var, psm in _ticket_variants(img):
+                texts.append(_tess(var, psm))
+                if found():
+                    break
     return "\n".join(texts), words
+
+
+def ocr_pdf(path, wanted=None):
+    return ocr_images(load_images(path), wanted)
 
 
 def text_words(path, max_pages=3):
@@ -478,18 +626,20 @@ def text_words(path, max_pages=3):
     return words
 
 
-def pdf_text(path, cfg):
+def pdf_text(path, cfg, wanted=None):
+    """Texte d'une pièce (PDF texte, PDF scanné ou photo). Retourne (texte, mode de lecture, mots positionnés)."""
     text, how, words = "", "texte", []
-    try:
-        from pypdf import PdfReader
-        r = PdfReader(path)
-        text = "\n".join((p.extract_text() or "") for p in r.pages[:10])
-    except Exception:
-        text = ""
+    if not path.lower().endswith(IMG_EXT):
+        try:
+            from pypdf import PdfReader
+            r = PdfReader(path)
+            text = "\n".join((p.extract_text() or "") for p in r.pages[:10])
+        except Exception:
+            text = ""
     if len(text.strip()) < 30:
         if cfg["ocr"] and ocr_available():
             try:
-                (text, words), how = ocr_pdf(path), "ocr"
+                (text, words), how = ocr_pdf(path, wanted), "ocr"
             except Exception:
                 text, how = "", "illisible"
         else:
@@ -544,28 +694,39 @@ def locate(words, entry):
 def score(entry, pdf, cfg):
     if not entry["ttc"] or entry["ttc"] not in pdf["amounts"]:
         return None
-    date_ok = False
+    date_ok = date_fz = False
     if entry["date"]:
         tol = cfg["tolerance_jours"]
         date_ok = any(abs((d - entry["date"]).days) <= tol for d in pdf["dates"])
+        # date relue en corrigeant les confusions OCR (0 lu 6, etc.) : indice un peu moins fort
+        date_fz = not date_ok and any(abs((d - entry["date"]).days) <= tol for d in pdf.get("dates_fz", ()))
     toks = entry["tokens"]
-    found = sum(1 for t in toks if t in pdf["words"] or t in pdf["fname"])
+    found = sum(1 for t in toks if t in pdf["words"] or t in pdf["fname"] or
+                (len(t) >= 5 and t in pdf["compact"]))
     name_ratio = found / len(toks) if toks else 0.0
     name_ok = name_ratio >= 0.5
     ref_ok = bool(entry["PieceRef"]) and len(norm(entry["PieceRef"]).replace(" ", "")) >= 4 and \
         norm(entry["PieceRef"]).replace(" ", "") in pdf["compact"]
     # une facture se rattache à l'écriture d'achat/vente (comptes 6/7), pas à son règlement
-    is_invoice = "facture" in pdf["words"] or "invoice" in pdf["words"]
+    receipt = pdf.get("receipt", False)
+    is_invoice = "facture" in pdf["words"] or "invoice" in pdf["words"] or receipt
     bonus = (15 if is_invoice else 3) if entry["has_charge_produit"] else 0
-    pts = 40 + (30 if date_ok else 0) + int(30 * name_ratio) + (20 if ref_ok else 0) + bonus
-    criteria = sum([date_ok, name_ok, ref_ok])
+    key = receipt and entry["ttc"] in pdf.get("key", ())
+    pts = 40 + (30 if date_ok else 22 if date_fz else 0) + int(30 * name_ratio) + (20 if ref_ok else 0) + bonus + \
+        (5 if key else 0)
+    criteria = sum([date_ok or date_fz, name_ok, ref_ok])
     if criteria >= 2:
         level = "certain"
     elif criteria == 1:
         level = "probable"
     else:
         level = "faible"
-    return {"points": pts, "level": level, "date_ok": date_ok, "name_ratio": name_ratio, "ref_ok": ref_ok}
+    # ticket de caisse : l'enseigne diffère souvent de la raison sociale du FEC. Le TOTAL payé
+    # (ligne TOTAL / MONTANT / CB) + la date exacte suffisent alors à être certain.
+    if level == "probable" and key and date_ok:
+        level = "certain"
+    return {"points": pts, "level": level, "date_ok": date_ok or date_fz, "name_ratio": name_ratio, "ref_ok": ref_ok,
+            "key": key}
 
 
 def match(entries, pdfs, cfg):
@@ -585,18 +746,35 @@ def match(entries, pdfs, cfg):
         best_for_pdf[p["file"]].append((pts, e, s))
         best_for_entry[id(e)].append((pts, p, s))
 
+    def sig(e):   # deux écritures de même montant, date, tiers et journal sont interchangeables
+        return (e["ttc"], e["date"], frozenset(e["tokens"]), e["JournalCode"], e["has_charge_produit"])
+
+    def only_twins(pdf_file, e):
+        cands = [x for x in best_for_pdf[pdf_file] if id(x[1]) not in used_entry]
+        if not cands:
+            return True
+        top = cands[0][0]
+        return all(sig(x[1]) == sig(e) for x in cands if x[0] >= top - 10)
+
     results, used_pdf, used_entry = [], set(), set()
     for pts, p, e, s in pairs:
         if p["file"] in used_pdf or id(e) in used_entry:
             continue
         rivals_p = [x for x in best_for_pdf[p["file"]] if x[1] is not e and id(x[1]) not in used_entry and x[0] >= pts - 10]
         rivals_e = [x for x in best_for_entry[id(e)] if x[1] is not p and x[1]["file"] not in used_pdf and x[0] >= pts - 10]
+        twins = [x for x in rivals_p if sig(x[1]) == sig(e)]
+        rivals_p = [x for x in rivals_p if sig(x[1]) != sig(e)]
+        twin_pdfs = [x for x in rivals_e if only_twins(x[1]["file"], e)]
+        rivals_e = [x for x in rivals_e if not only_twins(x[1]["file"], e)]
         status = s["level"]
         note = ""
         if rivals_p or rivals_e:
             status = "ambigu"
             others = [r[1]["EcritureNum"] for r in rivals_p] + [r[1]["file"] for r in rivals_e]
             note = "Autres candidats proches : " + ", ".join(others[:5])
+        if status != "ambigu" and (twins or twin_pdfs):
+            note = ("Écritures identiques (même montant, date et tiers) : %s. Leurs pièces sont interchangeables, "
+                    "l'attribution est faite dans l'ordre." % ", ".join([e["PieceRef"]] + [x[1]["PieceRef"] for x in twins]))
         results.append({"pdf": p, "entry": e, "s": s, "status": status, "note": note})
         if status != "ambigu":
             used_pdf.add(p["file"])
@@ -609,7 +787,7 @@ def match(entries, pdfs, cfg):
 SAFE_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 
 
-def target_name(e, cfg):
+def target_name(e, cfg, ext=".pdf"):
     vals = {"PieceRef": e["PieceRef"] or e["EcritureNum"], "EcritureNum": e["EcritureNum"],
             "JournalCode": e["JournalCode"], "Date": e["date"].strftime("%Y%m%d") if e["date"] else "",
             "Tiers": e["tiers_affiche"], "Montant": "%d,%02d" % divmod(e["ttc"], 100)}
@@ -617,7 +795,12 @@ def target_name(e, cfg):
         name = cfg["format_nom"].format(**vals)
     except (KeyError, IndexError, ValueError):
         name = vals["PieceRef"]
-    return safe_filename(name)[:150] + ".pdf"
+    return safe_filename(name)[:150] + ext
+
+
+def ext_of(fname):
+    e = os.path.splitext(fname)[1].lower()
+    return ".jpg" if e == ".jpeg" else (".tif" if e == ".tiff" else e)
 
 
 # --------------------------------------------------------------------------
@@ -641,9 +824,10 @@ LVL_TXT = {"certain": "Certain", "probable": "Probable", "faible": "Faible", "am
 
 
 def list_pdfs(folder):
+    """Pièces du dossier : PDF et photos (JPG, PNG, TIFF…), hors fichiers produits par RefMatch."""
     files, skipped = [], []
     for f in sorted(os.listdir(folder), key=str.lower):
-        if not f.lower().endswith(".pdf"):
+        if not f.lower().endswith(PIECE_EXT) or f.lower().startswith(SKIP_PREFIX):
             continue
         p = os.path.join(folder, f)
         if is_plain_file(p) and os.path.getsize(p) <= MAX_PDF_BYTES:
@@ -651,6 +835,85 @@ def list_pdfs(folder):
         else:
             skipped.append(f)
     return files, skipped
+
+
+def piece_info(f, text, how, words):
+    n = norm(text)
+    ocr = how == "ocr"
+    return {"file": f, "how": how, "boxes_src": words,
+            "amounts": amounts_in(text) | (amounts_fuzzy(text) if ocr else set()),
+            "dates": dates_in(text), "dates_fz": dates_fuzzy(text) if ocr else set(),
+            "key": key_amounts(text), "receipt": bool(RECEIPT_RE.search(n)),
+            "words": set(n.split()), "compact": n.replace(" ", ""), "fname": norm(f)}
+
+
+def group_tickets(entries, pdfs, results, cfg, files):
+    """Note de frais : une seule écriture regroupe plusieurs tickets. On cherche, parmi les pièces sans
+    correspondance, l'unique combinaison de tickets dont les TOTAL additionnés font exactement le TTC
+    de l'écriture, avec des dates compatibles. Proposé « à valider », jamais coché d'office."""
+    used_files = {r["pdf"]["file"] for r in results}
+    used_entries = {id(r["entry"]) for r in results if r["status"] != "ambigu"}
+    named = {os.path.splitext(f)[0].lower() for f in files}
+    free = [p for p in pdfs if p["file"] not in used_files and p["key"]]
+    if len(free) < 2:
+        return []
+    proposals = []
+    for e in entries:
+        if id(e) in used_entries or not e["ttc"] or not e["date"] or not e["has_charge_produit"]:
+            continue
+        if (e["PieceRef"] or "").lower() in named:
+            continue
+        lo, hi = e["date"] - dt.timedelta(days=92), e["date"] + dt.timedelta(days=7)
+        cands = []
+        for p in free:
+            ds = p["dates"] | p["dates_fz"]
+            if not ds or not any(lo <= d <= hi for d in ds):
+                continue
+            opts = sorted(a for a in p["key"] if 0 < a < e["ttc"])
+            if opts:
+                cands.append((p, opts[-3:]))
+        if len(cands) < 2 or len(cands) > 30:
+            continue
+        sols, target = [], e["ttc"]
+
+        def dfs(i, rest, chosen):
+            if len(sols) > 1:
+                return
+            if rest == 0 and len(chosen) >= 2:
+                sols.append(list(chosen))
+                return
+            if i == len(cands) or rest <= 0:
+                return
+            p, opts = cands[i]
+            for a in opts:
+                if a <= rest:
+                    chosen.append((p, a))
+                    dfs(i + 1, rest - a, chosen)
+                    chosen.pop()
+            dfs(i + 1, rest, chosen)
+        dfs(0, target, [])
+        if len(sols) == 1:
+            proposals.append((e, sols[0]))
+    # une pièce ne peut appartenir qu'à un regroupement
+    count = defaultdict(int)
+    for e, sol in proposals:
+        for p, _ in sol:
+            count[p["file"]] += 1
+    out = []
+    for e, sol in proposals:
+        if any(count[p["file"]] > 1 for p, _ in sol):
+            continue
+        g = {"entry": e, "members": [(p["file"], a) for p, a in sol], "rows": [], "selected": False, "new": ""}
+        n = len(sol)
+        for i, (p, a) in enumerate(sorted(sol, key=lambda x: natkey(x[0]["file"])), 1):
+            r = {"pdf": p, "entry": e, "group": g, "part": a, "status": "probable",
+                 "s": {"points": 0, "level": "probable", "date_ok": False, "name_ratio": 0.0, "ref_ok": False, "key": True},
+                 "note": "Note de frais : ticket %d/%d (%s €). Les %d tickets additionnés font exactement %s €, "
+                         "TTC de %s. Validez pour les réunir dans un seul PDF %s (originaux conservés, renommés regroupe_…)."
+                         % (i, n, money(a), n, money(e["ttc"]), e["PieceRef"], e["PieceRef"] + ".pdf")}
+            g["rows"].append(r)
+            out.append(r)
+    return out
 
 
 def analyze(folder, cfg, progress=None):
@@ -662,24 +925,28 @@ def analyze(folder, cfg, progress=None):
     fec = fecs[0]
     entries = [e for e in read_fec(fec) if e["JournalCode"].upper() not in cfg["journaux_exclus"]]
     files, skipped = list_pdfs(folder)
+    wanted = defaultdict(set)          # montant -> dates des écritures (sert à renforcer l'OCR des tickets)
+    for e in entries:
+        if e["ttc"]:
+            wanted[e["ttc"]].add(e["date"])
     pdfs, diag = [], []
     for i, f in enumerate(files, 1):
         if progress:
             progress(i, len(files), f)
-        text, how, words = pdf_text(os.path.join(folder, f), cfg)
+        text, how, words = pdf_text(os.path.join(folder, f), cfg, wanted)
         if cfg.get("diagnostic"):
             diag.append("===== %s (%s)\n%s\n" % (f, how, text))
-        n = norm(text)
-        pdfs.append({"file": f, "how": how, "boxes_src": words, "amounts": amounts_in(text), "dates": dates_in(text),
-                     "words": set(n.split()), "compact": n.replace(" ", ""), "fname": norm(f)})
+        pdfs.append(piece_info(f, text, how, words))
     if diag:
         with open(os.path.join(folder, "diagnostic_lecture_pdf.txt"), "w", encoding="utf-8") as fh:
             fh.write("\n".join(diag))
 
     results = match(entries, pdfs, cfg)
+    results += group_tickets(entries, pdfs, results, cfg, files)
     for r in results:
         try:
-            r["zones"] = locate(r["pdf"]["boxes_src"], r["entry"])
+            ent = dict(r["entry"], ttc=r["part"], date=None) if r.get("group") else r["entry"]
+            r["zones"] = locate(r["pdf"]["boxes_src"], ent)
         except Exception:
             r["zones"] = {"montant": None, "date": None, "nom": None}
     min_lvl = LEVELS.get(cfg["niveau_min"], 3)
@@ -688,20 +955,40 @@ def analyze(folder, cfg, progress=None):
         r["new"], r["selected"], r["action"] = "", False, "a_verifier"
         if r["status"] == "ambigu":
             continue
-        new = target_name(r["entry"], cfg)
+        if r.get("group"):
+            continue
+        new = target_name(r["entry"], cfg, ext_of(r["pdf"]["file"]))
         if new.lower() == r["pdf"]["file"].lower():
             r["new"], r["action"] = new, "deja_bon_nom"
             continue
-        base, k = new[:-4], 2
-        while new.lower() in taken:
-            new = "%s_%d.pdf" % (base, k)
+        base, ext = os.path.splitext(new)
+        k = 2
+        while new.lower() in taken or any(new.lower()[:-len(ext)] + x in taken for x in PIECE_EXT):
+            new = "%s_%d%s" % (base, k, ext)
             k += 1
         taken.add(new.lower())
         r["new"] = new
         if LEVELS[r["status"]] >= min_lvl:
             r["selected"], r["action"] = True, "a_renommer"
+    for g in {id(r["group"]): r["group"] for r in results if r.get("group")}.values():
+        new = target_name(g["entry"], cfg, ".pdf")
+        stem = new[:-4].lower()
+        if any(stem + x in taken for x in PIECE_EXT):
+            g["new"], g["note_fin"] = "", "une pièce porte déjà le nom %s : regroupement non proposé" % new
+            for r in g["rows"]:
+                r["new"], r["note"] = "", g["note_fin"]
+            continue
+        taken.add(new.lower())
+        g["new"] = new
+        for r in g["rows"]:
+            r["new"] = new
+            r["action"] = "a_regrouper"
+            r["selected"] = g["selected"] = LEVELS[r["status"]] >= min_lvl
     matched = {r["pdf"]["file"] for r in results}
     unmatched = [p for p in pdfs if p["file"] not in matched]
+    refs = {e["PieceRef"] for e in entries if e["PieceRef"]}
+    for p in unmatched:     # déjà nommée d'après le FEC (ex. note de frais regroupée) : rien à faire
+        p["named_ref"] = os.path.splitext(p["file"])[0] in refs
     return {"folder": folder, "fec": fec, "entries": entries, "pdfs": pdfs, "results": results,
             "unmatched": unmatched, "skipped": skipped, "diagnostic": bool(diag)}
 
@@ -715,16 +1002,20 @@ def write_report(an):
                     "PieceRef", "date_FEC", "tiers", "montant_TTC", "date_ok", "nom_trouve_%", "ref_trouvee", "remarque"])
         for r in an["results"]:
             e, s = r["entry"], r["s"]
-            action = "a_renommer" if r["selected"] else r["action"]
+            action = ("a_regrouper" if r.get("group") else "a_renommer") if r["selected"] else r["action"]
             w.writerow([r["pdf"]["file"], r["pdf"]["how"], LVL_TXT[r["status"]], action, r["new"],
                         e["JournalCode"], e["EcritureNum"], e["PieceRef"],
                         e["date"].isoformat() if e["date"] else "", e["tiers_affiche"],
                         money(e["ttc"]), "oui" if s["date_ok"] else "non",
                         int(s["name_ratio"] * 100), "oui" if s["ref_ok"] else "non", r["note"]])
         for p in an["unmatched"]:
+            if p.get("named_ref"):
+                w.writerow([p["file"], p["how"], "Déjà nommé", "rien", p["file"], "", "", os.path.splitext(p["file"])[0],
+                            "", "", "", "", "", "", "Le nom est déjà une PieceRef du FEC"])
+                continue
             w.writerow([p["file"], p["how"], "Aucun", "a_traiter_main", "", "", "", "", "", "", "", "", "", "",
-                        "PDF scanné sans texte" if p["how"] == "scanne_sans_ocr"
-                        else "Aucun montant TTC du FEC trouvé dans ce PDF"])
+                        "Pièce scannée sans texte" if p["how"] == "scanne_sans_ocr"
+                        else "Aucun montant TTC du FEC lu dans cette pièce (photo trop abîmée ?)"])
     return report
 
 
@@ -744,21 +1035,54 @@ def sha256_file(path):
     return h.hexdigest()
 
 
-JOURNAL_HEAD = ["ancien_nom", "nouveau_nom", "action", "EcritureNum", "PieceRef", "date_fec", "JournalCode", "sha256"]
+JOURNAL_HEAD = ["ancien_nom", "nouveau_nom", "action", "EcritureNum", "PieceRef", "date_fec", "JournalCode", "sha256",
+                "pdf_regroupe", "montant_ticket"]
+
+
+def merge_to_pdf(folder, members, dst):
+    """Réunit des tickets (PDF ou photos) dans un seul PDF. Rien n'est envoyé nulle part : tout est fait en mémoire
+    puis écrit dans le dossier."""
+    import io
+    from pypdf import PdfReader, PdfWriter
+    from PIL import Image, ImageOps
+    w = PdfWriter()
+    for f in members:
+        path = os.path.join(folder, f)
+        if f.lower().endswith(IMG_EXT):
+            with Image.open(path) as im:
+                if im.width * im.height > MAX_PIXELS:
+                    raise ValueError("image trop grande : %s" % f)
+                im = ImageOps.exif_transpose(im).convert("RGB")
+                buf = io.BytesIO()
+                im.save(buf, "PDF", resolution=max(72.0, im.width / 3.5))   # ~9 cm de large
+            buf.seek(0)
+            src = PdfReader(buf)
+        else:
+            src = PdfReader(path)
+        for page in src.pages:
+            w.add_page(page)
+    with open(dst, "wb") as fh:
+        w.write(fh)
+    return len(w.pages)
 
 
 def apply_renames(folder, items):
-    """Renomme les PDF choisis ; journal pour annuler. Retourne (journal, nb renommés, nb ignorés)."""
+    """Renomme les pièces choisies (et réunit les tickets d'une note de frais) ; journal pour annuler.
+    Retourne (journal, nb traités, nb ignorés)."""
     stamp = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
     journal = os.path.join(folder, "journal_renommage_%s.csv" % stamp)
     done = skipped = 0
+    groups = {}
     with open(journal, "w", encoding="utf-8-sig", newline="") as fh:
         w = SafeWriter(fh)
         w.writerow(JOURNAL_HEAD)
         for r in items:
+            e = r["entry"]
+            if r.get("group"):
+                groups.setdefault(id(r["group"]), r["group"])
+                continue
             src = os.path.join(folder, r["pdf"]["file"])
             dst = os.path.join(folder, r["new"])
-            e = r["entry"]
             if os.path.lexists(dst) or os.path.basename(r["new"]) != r["new"] or not is_plain_file(src):
                 w.writerow([r["pdf"]["file"], r["new"], "ignore", e["EcritureNum"], e["PieceRef"], "", e["JournalCode"], ""])
                 skipped += 1
@@ -769,14 +1093,44 @@ def apply_renames(folder, items):
                         e["date"].isoformat() if e["date"] else "", e["JournalCode"], digest])
             fh.flush()
             done += 1
+        for g in groups.values():
+            e, new = g["entry"], g["new"]
+            members = sorted(g["members"], key=lambda x: natkey(x[0]))
+            dst = os.path.join(folder, new)
+            ok = new and os.path.basename(new) == new and not os.path.lexists(dst) and \
+                all(is_plain_file(os.path.join(folder, f)) for f, _ in members)
+            if not ok:
+                for f, a in members:
+                    w.writerow([f, new, "ignore", e["EcritureNum"], e["PieceRef"], "", e["JournalCode"], "", new, a])
+                    skipped += 1
+                continue
+            digests = {f: sha256_file(os.path.join(folder, f)) for f, _ in members}
+            merge_to_pdf(folder, [f for f, _ in members], dst)
+            w.writerow(["", new, "cree", e["EcritureNum"], e["PieceRef"], e["date"].isoformat() if e["date"] else "",
+                        e["JournalCode"], sha256_file(dst), new, sum(a for _, a in members)])
+            for f, a in members:
+                kept = safe_filename("regroupe_%s__%s" % (os.path.splitext(new)[0], f))[:200]
+                if os.path.lexists(os.path.join(folder, kept)):
+                    kept = f
+                else:
+                    os.rename(os.path.join(folder, f), os.path.join(folder, kept))
+                w.writerow([f, kept, "regroupe", e["EcritureNum"], e["PieceRef"],
+                            e["date"].isoformat() if e["date"] else "", e["JournalCode"], digests[f], new, a])
+                done += 1
+            fh.flush()
     return journal, done, skipped
 
 
 # --------------------------------------------------------------------------
 # Contrôle après renommage
 # --------------------------------------------------------------------------
+def list_pieces_all(folder):
+    return [f for f in os.listdir(folder) if f.lower().endswith(PIECE_EXT) and not f.lower().startswith(SKIP_PREFIX)
+            and is_plain_file(os.path.join(folder, f))]
+
+
 def controle(folder, journal, cfg, progress=None):
-    """Vérifie un renommage. Retourne (lignes de contrôle, anomalies globales, factures sans PDF, chemin CSV)."""
+    """Vérifie un renommage. Retourne (lignes de contrôle, anomalies globales, factures sans pièce, chemin CSV)."""
     fecs = find_fec(folder)
     if len(fecs) != 1:
         raise ValueError("Il faut exactement un FEC dans le dossier pour le contrôle.")
@@ -787,7 +1141,12 @@ def controle(folder, journal, cfg, progress=None):
     for e in all_entries:
         by_num_only[e["EcritureNum"]].append(e)
     jpath = os.path.join(folder, os.path.basename(journal))
-    rows = [r for r in csv.DictReader(open(jpath, encoding="utf-8-sig"), delimiter=";") if r.get("action") == "renomme"]
+    allrows = list(csv.DictReader(open(jpath, encoding="utf-8-sig"), delimiter=";"))
+    rows = [r for r in allrows if r.get("action") in ("renomme", "cree")]
+    members = defaultdict(list)
+    for r in allrows:
+        if r.get("action") == "regroupe":
+            members[csv_unsafe(r.get("pdf_regroupe") or "")].append(r)
     checks = []
     for i, r in enumerate(rows, 1):
         new, old = csv_unsafe(r["nouveau_nom"]), csv_unsafe(r["ancien_nom"])
@@ -795,9 +1154,10 @@ def controle(folder, journal, cfg, progress=None):
             progress(i, len(rows), new)
         path = os.path.join(folder, new)
         e = by_num.get((r.get("JournalCode", ""), r["EcritureNum"])) or (by_num_only.get(r["EcritureNum"]) or [None])[0]
+        stem, ext = os.path.splitext(new)
         c = {"fichier": new, "ancien": old, "PieceRef": r["PieceRef"], "notes": []}
         c["existe"] = is_plain_file(path)
-        c["nom_exact"] = new[:-4] in refs and new.endswith(".pdf") and new[:-4] == r["PieceRef"]
+        c["nom_exact"] = stem in refs and ext.lower() in PIECE_EXT and stem == r["PieceRef"]
         want = r.get("sha256") or ""
         if not c["existe"]:
             c["contenu"] = None
@@ -807,39 +1167,68 @@ def controle(folder, journal, cfg, progress=None):
         else:
             c["contenu"] = sha256_file(path) == want
         c["montant"] = c["date"] = c["tiers"] = None
-        if c["existe"] and e:
-            text, how, _ = pdf_text(path, cfg)
-            amounts, dates, words = amounts_in(text), dates_in(text), set(norm(text).split())
+        if r["action"] == "cree":
+            # note de frais : PDF réunissant plusieurs tickets
+            mem = members.get(new, [])
+            c["ancien"] = " + ".join(csv_unsafe(m["ancien_nom"]) for m in mem)
+            parts = 0
+            intact = True
+            for m in mem:
+                kept = os.path.join(folder, csv_unsafe(m["nouveau_nom"]))
+                if not is_plain_file(kept) or (m.get("sha256") and sha256_file(kept) != m["sha256"]):
+                    intact = False
+                    c["notes"].append("ticket d'origine absent ou modifié : %s" % csv_unsafe(m["nouveau_nom"]))
+                try:
+                    parts += int(m.get("montant_ticket") or 0)
+                except ValueError:
+                    pass
+            if c["existe"] and mem:
+                try:
+                    from pypdf import PdfReader
+                    npages = len(PdfReader(path).pages)
+                except Exception:
+                    npages = -1
+                if npages < len(mem):
+                    intact = False
+                    c["notes"].append("le PDF regroupé n'a que %d page(s) pour %d tickets" % (max(npages, 0), len(mem)))
+            c["montant"] = bool(e) and bool(mem) and parts == e["ttc"]
+            c["date"] = intact and bool(mem)
+            c["notes"].append("note de frais : %d tickets réunis (%s €)" % (len(mem), money(parts)))
+        elif c["existe"] and e:
+            text, how, _ = pdf_text(path, cfg, {e["ttc"]: {e["date"]}})
+            amounts = amounts_in(text) | amounts_fuzzy(text)
+            dates = dates_in(text) | dates_fuzzy(text)
+            words, compact = set(norm(text).split()), norm(text).replace(" ", "")
             c["montant"] = e["ttc"] in amounts
             tol = cfg.get("tolerance_jours", 0)
             c["date"] = bool(e["date"]) and any(abs((d - e["date"]).days) <= tol for d in dates)
             toks = e["tokens"]
-            c["tiers"] = bool(toks) and sum(1 for t in toks if t in words) / len(toks) >= 0.5
+            c["tiers"] = bool(toks) and sum(1 for t in toks if t in words or (len(t) >= 5 and t in compact)) / len(toks) >= 0.5
         elif not e:
             c["notes"].append("écriture introuvable dans le FEC")
         crit = [c["existe"], c["nom_exact"], c["contenu"] is not False, c["montant"], c["date"] or c["tiers"]]
         c["ok"] = all(bool(x) for x in crit) and c["contenu"] is not None
-        if c["ok"] and not (c["date"] and c["tiers"]):
+        if c["ok"] and r["action"] != "cree" and not (c["date"] and c["tiers"]):
             c["notes"].append("date ou tiers non relu : vérifier visuellement")
         checks.append(c)
 
     # contrôles globaux sur tout le dossier
-    pdfs = [f for f in os.listdir(folder) if f.lower().endswith(".pdf") and is_plain_file(os.path.join(folder, f))]
+    pieces = list_pieces_all(folder)
     anomalies = []
     seen = defaultdict(list)
-    for f in pdfs:
-        seen[f[:-4].casefold()].append(f)
+    for f in pieces:
+        seen[os.path.splitext(f)[0].casefold()].append(f)
     for k, fs in seen.items():
         if len(fs) > 1:
-            anomalies.append("Plusieurs PDF pour la même PieceRef (à la casse près) : " + ", ".join(fs))
-    for f in pdfs:
-        m = re.match(r"^(.*)_(\d+)$", f[:-4])
+            anomalies.append("Plusieurs pièces pour la même PieceRef (à la casse ou à l'extension près) : " + ", ".join(fs))
+    for f in pieces:
+        stem = os.path.splitext(f)[0]
+        m = re.match(r"^(.*)_(\d+)$", stem)
         if m and m.group(1) in refs:
             anomalies.append("Suffixe en trop : %s (ne sera pas lié, la PieceRef est %s)" % (f, m.group(1)))
-        stem = f[:-4]
         if stem not in refs and stem.casefold() in {x.casefold() for x in refs}:
             anomalies.append("Casse différente de la PieceRef du FEC : %s" % f)
-    named = {f[:-4] for f in pdfs}
+    named = {os.path.splitext(f)[0] for f in pieces}
     missing = sorted({e["PieceRef"] for e in all_entries
                       if e["PieceRef"] and e["has_charge_produit"] and e["tiers"] and e["PieceRef"] not in named})
 
@@ -858,7 +1247,7 @@ def controle(folder, journal, cfg, progress=None):
         for a in anomalies:
             w.writerow(["ANOMALIE", a])
         for m in missing:
-            w.writerow(["FACTURE SANS PDF", m])
+            w.writerow(["FACTURE SANS PIECE", m])
     return checks, anomalies, missing, out
 
 
@@ -872,7 +1261,7 @@ def run(folder, apply_mode, cfg, interactive):
     print("Traitement 100 % local. Aucune donnée n'est envoyée sur Internet.\n")
 
     def prog(i, n, f):
-        print("\rLecture des PDF : %d/%d" % (i, n), end="", flush=True)
+        print("\rLecture des pièces : %d/%d" % (i, n), end="", flush=True)
     an = analyze(folder, cfg, prog)
     print()
     if an["skipped"]:
@@ -881,8 +1270,10 @@ def run(folder, apply_mode, cfg, interactive):
     planned = [r for r in an["results"] if r["selected"]]
     n_amb = sum(1 for r in an["results"] if r["status"] == "ambigu")
     n_ver = sum(1 for r in an["results"] if r["action"] == "a_verifier") - n_amb
-    print("Résultat : %d PDF, %d à renommer, %d à vérifier, %d ambigus, %d sans correspondance."
-          % (len(an["pdfs"]), len(planned), n_ver, n_amb, len(an["unmatched"])))
+    n_grp = len({id(r["group"]) for r in an["results"] if r.get("group") and r["new"]})
+    print("Résultat : %d pièces, %d à renommer, %d à vérifier, %d ambiguës, %d sans correspondance, "
+          "%d note(s) de frais à valider (dans la fenêtre)."
+          % (len(an["pdfs"]), len(planned), n_ver, n_amb, sum(1 for p in an["unmatched"] if not p.get("named_ref")), n_grp))
     print("Rapport détaillé : %s" % os.path.basename(report))
     if not planned:
         return 0
@@ -896,9 +1287,9 @@ def run(folder, apply_mode, cfg, interactive):
             print("Aucun fichier renommé.")
             return 0
     journal, done, _ = apply_renames(folder, planned)
-    print("%d PDF renommés. Journal (sert à annuler) : %s" % (done, os.path.basename(journal)))
+    print("%d pièces renommées. Journal (sert à annuler) : %s" % (done, os.path.basename(journal)))
     checks, anomalies, missing, out = controle(folder, journal, cfg)
-    print("Contrôle : %d/%d conformes, %d anomalie(s), %d facture(s) du FEC sans PDF. Détail : %s"
+    print("Contrôle : %d/%d conformes, %d anomalie(s), %d facture(s) du FEC sans pièce. Détail : %s"
           % (sum(c["ok"] for c in checks), len(checks), len(anomalies), len(missing), os.path.basename(out)))
     return 0
 
@@ -909,8 +1300,16 @@ def undo(folder, journal):
         return 0
     rows = list(csv.DictReader(open(journal, encoding="utf-8-sig"), delimiter=";"))
     n = 0
+    stamp = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
     for r in reversed(rows):
-        if r.get("action") != "renomme":
+        if r.get("action") == "cree":
+            # aucun fichier n'est jamais supprimé : le PDF regroupé est mis de côté sous le nom annule_…
+            new = csv_unsafe(r["nouveau_nom"])
+            src = os.path.join(folder, new)
+            if os.path.basename(new) == new and is_plain_file(src):
+                os.rename(src, os.path.join(folder, "annule_%s_%s" % (stamp, new)))
+            continue
+        if r.get("action") not in ("renomme", "regroupe"):
             continue
         old, new = csv_unsafe(r["ancien_nom"]), csv_unsafe(r["nouveau_nom"])
         if os.path.basename(old) != old or os.path.basename(new) != new:
@@ -998,9 +1397,9 @@ def gui_main(folder, diagnostic=False):
     body.pack(fill="both", expand=True)
     cols = ("sel", "pdf", "new", "statut", "tiers", "montant", "date", "criteres")
     tree = ttk.Treeview(body, columns=cols, show="headings", selectmode="browse")
-    for c, t, w, anc in (("sel", "✓", 44, "center"), ("pdf", "PDF actuel", 220, "w"), ("new", "Nouveau nom (PieceRef)", 220, "w"),
+    for c, t, w, anc in (("sel", "✓", 44, "center"), ("pdf", "Pièce actuelle", 220, "w"), ("new", "Nouveau nom (PieceRef)", 220, "w"),
                          ("statut", "Statut", 110, "center"), ("tiers", "Tiers / libellé", 210, "w"),
-                         ("montant", "TTC", 100, "e"), ("date", "Date FEC", 100, "center"),
+                         ("montant", "TTC", 130, "e"), ("date", "Date FEC", 100, "center"),
                          ("criteres", "Mt · Date · Nom · Réf", 170, "center")):
         tree.heading(c, text=t)
         tree.column(c, width=w, anchor=anc, stretch=c in ("pdf", "new", "tiers"))
@@ -1011,7 +1410,7 @@ def gui_main(folder, diagnostic=False):
     tree.pack(side="left", fill="both", expand=True)
     sb.pack(side="right", fill="y")
 
-    detail = tk.Label(root, text="Survolez une ligne pour voir l'aperçu (montant, date, nom). Cliquez sur la case ✓ pour ajouter ou retirer un PDF. Double-clic : ouvrir le PDF.",
+    detail = tk.Label(root, text="Survolez une ligne pour voir l'aperçu (montant, date, nom). Cliquez sur la case ✓ pour ajouter ou retirer une pièce. Double-clic : ouvrir la pièce (PDF ou photo).",
                       font=(FONT, 9), fg=MUTED, bg=BG, anchor="w", justify="left", padx=24, wraplength=1200)
     detail.pack(fill="x")
 
@@ -1058,6 +1457,8 @@ def gui_main(folder, diagnostic=False):
         card_vals["fait"].configure(text=str(n))
 
     def crit(r):
+        if r.get("group"):
+            return "somme des tickets ✔"
         s = r["s"]
         return "  ".join(["✔", "✔" if s["date_ok"] else "✘", "✔" if s["name_ratio"] >= 0.5 else "✘",
                           "✔" if s["ref_ok"] else "✘"])
@@ -1066,28 +1467,40 @@ def gui_main(folder, diagnostic=False):
         an = state["an"]
         tree.delete(*tree.get_children())
         state["rows"].clear()
-        order = sorted(an["results"], key=lambda r: (-LEVELS[r["status"]], natkey(r["pdf"]["file"])))
+        order = sorted(an["results"], key=lambda r: (-LEVELS[r["status"]], bool(r.get("group")),
+                                                     r["entry"]["PieceRef"] if r.get("group") else "",
+                                                     natkey(r["pdf"]["file"])))
         for r in order:
             e = r["entry"]
+            mt = money(e["ttc"]) + " €"
             if r["action"] == "deja_bon_nom":
                 sel, stat, tag = "•", "Déjà nommé", "fait"
             elif r["status"] == "ambigu":
                 sel, stat, tag = "", "Ambigu", "ambigu"
+            elif r.get("group"):
+                sel, stat, tag = ("☑" if r["group"]["selected"] else "☐") if r["new"] else "", "Note de frais", "probable"
+                mt = "%s / %s €" % (money(r["part"]), money(e["ttc"]))
             else:
                 sel, stat, tag = ("☑" if r["selected"] else "☐"), LVL_TXT[r["status"]], r["status"]
             iid = tree.insert("", "end", values=(sel, r["pdf"]["file"], r["new"] or "—", stat, e["tiers_affiche"],
-                                                 money(e["ttc"]) + " €", e["date"].strftime("%d/%m/%Y") if e["date"] else "",
+                                                 mt, e["date"].strftime("%d/%m/%Y") if e["date"] else "",
                                                  crit(r)), tags=(tag,))
             state["rows"][iid] = r
         for p in sorted(an["unmatched"], key=lambda p: natkey(p["file"])):
-            why = "PDF scanné illisible" if p["how"] in ("scanne_sans_ocr", "illisible") else "Aucun montant du FEC trouvé"
+            why = "Pièce illisible : à rattacher à la main" if p["how"] in ("scanne_sans_ocr", "illisible") \
+                else "Aucun montant du FEC lu : à vérifier à la main"
+            if p.get("named_ref"):
+                iid = tree.insert("", "end", values=("•", p["file"], p["file"], "Déjà nommé", "Nom = PieceRef du FEC",
+                                                     "", "", ""), tags=("fait",))
+                state["rows"][iid] = {"pdf": p, "none": True}
+                continue
             iid = tree.insert("", "end", values=("", p["file"], "—", "Aucun", why, "", "", ""), tags=("aucun",))
             state["rows"][iid] = {"pdf": p, "none": True}
         c = {k: 0 for k in COLORS}
         for r in an["results"]:
             if r["action"] != "deja_bon_nom":
                 c[r["status"] if r["status"] in c else "probable"] += 1
-        c["aucun"] = len(an["unmatched"])
+        c["aucun"] = sum(1 for p in an["unmatched"] if not p.get("named_ref"))
         for k in ("certain", "probable", "ambigu", "aucun"):
             card_vals[k].configure(text=str(c[k]))
         refresh_buttons()
@@ -1097,7 +1510,17 @@ def gui_main(folder, diagnostic=False):
             return
         iid = tree.identify_row(ev.y)
         r = state["rows"].get(iid)
-        if not r or r.get("none") or r["status"] == "ambigu" or r["action"] == "deja_bon_nom" or state["busy"]:
+        if not r or r.get("none") or r["status"] == "ambigu" or r["action"] == "deja_bon_nom" or state["busy"] \
+                or not r["new"]:
+            return
+        if r.get("group"):     # les tickets d'une note de frais se cochent ensemble
+            g = r["group"]
+            g["selected"] = not g["selected"]
+            for k, x in state["rows"].items():
+                if x.get("group") is g:
+                    x["selected"] = g["selected"]
+                    tree.set(k, "sel", "☑" if g["selected"] else "☐")
+            refresh_buttons()
             return
         r["selected"] = not r["selected"]
         tree.set(iid, "sel", "☑" if r["selected"] else "☐")
@@ -1117,8 +1540,14 @@ def gui_main(folder, diagnostic=False):
             r["pdf"]["file"], r["new"] or "(non renommé)", e["JournalCode"], e["EcritureNum"], e["PieceRef"],
             money(e["ttc"]), e["tiers_affiche"], "trouvée" if s["date_ok"] else "absente",
             int(s["name_ratio"] * 100), "trouvée" if s["ref_ok"] else "absente")
-        if r["note"]:
+        if r.get("group"):
+            txt = "%s  →  réuni dans %s    |  Journal %s · écriture %s · PieceRef %s · %s · %s\n%s" % (
+                r["pdf"]["file"], r["new"] or "(non proposé)", e["JournalCode"], e["EcritureNum"], e["PieceRef"],
+                e["tiers_affiche"], e["date"].strftime("%d/%m/%Y") if e["date"] else "", r["note"])
+        elif r["status"] == "ambigu":
             txt += "\n⚠ " + r["note"] + " — à traiter à la main, rien ne sera renommé."
+        elif r["note"]:
+            txt += "\nℹ " + r["note"]
         detail.configure(text=txt)
 
     def on_double(ev):
@@ -1144,12 +1573,25 @@ def gui_main(folder, diagnostic=False):
     def page_image(fname, pno):
         key = (fname, pno)
         if key not in page_cache:
-            import pypdfium2 as pdfium
-            pdf = pdfium.PdfDocument(os.path.join(folder, fname))
-            try:
-                page_cache[key] = pdf[min(pno, len(pdf) - 1)].render(scale=2.2).to_pil().convert("RGB")
-            finally:
-                pdf.close()
+            if fname.lower().endswith(IMG_EXT):
+                from PIL import Image, ImageOps
+                with Image.open(os.path.join(folder, fname)) as im:
+                    if im.width * im.height > MAX_PIXELS:
+                        raise ValueError("image trop grande")
+                    im = ImageOps.exif_transpose(im).convert("RGB")
+                    if max(im.size) > 2400:
+                        k = 2400 / max(im.size)
+                        im = im.resize((int(im.width * k), int(im.height * k)))
+                    page_cache[key] = im
+            else:
+                import pypdfium2 as pdfium
+                pdf = pdfium.PdfDocument(os.path.join(folder, fname))
+                try:
+                    w_, h_ = pdf[min(pno, len(pdf) - 1)].get_size()
+                    page_cache[key] = pdf[min(pno, len(pdf) - 1)].render(
+                        scale=min(2.2, 2400 / max(w_, h_, 1))).to_pil().convert("RGB")
+                finally:
+                    pdf.close()
             if len(page_cache) > 12:
                 page_cache.pop(next(iter(page_cache)))
         return page_cache[key]
@@ -1203,13 +1645,18 @@ def gui_main(folder, diagnostic=False):
         tk.Label(box, image=photo(fit(thumb, 300, 420)), bg=CARD, bd=1, relief="solid").grid(
             row=1, column=0, rowspan=3, padx=(0, 14), pady=(8, 0), sticky="n")
         if r.get("none"):
-            tk.Label(box, text="Aucune écriture du FEC ne correspond à cette pièce.\\nPage entière affichée.",
+            tk.Label(box, text="Aucune écriture du FEC ne correspond à cette pièce\n(ou la photo est trop abîmée pour être lue).\nPage entière affichée.",
                      font=(FONT, 10), fg=MUTED, bg=CARD, justify="left").grid(row=1, column=1, sticky="nw", pady=8)
         else:
             e = r["entry"]
-            vals = {"montant": "Montant TTC attendu : %s €" % money(e["ttc"]),
+            vals = {"montant": ("Montant du ticket : %s € (note de frais %s : %s €)" % (money(r["part"]), e["PieceRef"],
+                                money(e["ttc"]))) if r.get("group") else "Montant TTC attendu : %s €" % money(e["ttc"]),
                     "date": "Date attendue : %s" % (e["date"].strftime("%d/%m/%Y") if e["date"] else "—"),
                     "nom": "Tiers attendu : %s" % e["tiers_affiche"]}
+            if r.get("group"):
+                vals["date"] = "Note de frais du %s : le ticket est daté avant" % (
+                    e["date"].strftime("%d/%m/%Y") if e["date"] else "—")
+                vals["nom"] = "Salarié : %s (le ticket porte le nom du commerçant)" % e["tiers_affiche"]
             for i, key in enumerate(("montant", "date", "nom")):
                 f = tk.Frame(box, bg=CARD)
                 f.grid(row=1 + i, column=1, sticky="nw", pady=(8, 0))
@@ -1224,7 +1671,8 @@ def gui_main(folder, diagnostic=False):
                     tk.Label(f, image=photo(fit(crop, 380, 96)), bg=CARD, bd=2, relief="solid",
                              highlightthickness=0).pack(anchor="w", pady=(2, 0))
                 else:
-                    tk.Label(f, text="Zone non localisée dans la page : regardez la page entière à gauche.",
+                    tk.Label(f, text="Sans objet pour un ticket de note de frais." if r.get("group") and key != "montant"
+                             else "Zone non localisée dans la page : regardez la page entière à gauche.",
                              font=(FONT, 9), fg="#B54708", bg="#FFF6E0", padx=6, pady=4).pack(anchor="w", pady=(2, 0))
         win.update_idletasks()
         sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
@@ -1274,7 +1722,7 @@ def gui_main(folder, diagnostic=False):
                     status.configure(text="Lecture %d/%d : %s" % (m[1], m[2], m[3][:40]))
                 elif m[0] == "done":
                     state["an"], state["report"] = m[1], m[2]
-                    info.configure(text="Dossier : %s      FEC : %s (%d écritures)      %d PDF analysés" % (
+                    info.configure(text="Dossier : %s      FEC : %s (%d écritures)      %d pièces analysées" % (
                         folder, os.path.basename(m[1]["fec"]), len(m[1]["entries"]), len(m[1]["pdfs"])))
                     status.configure(text="Analyse terminée. Rapport : " + os.path.basename(m[2]))
                     prog.configure(value=0)
@@ -1327,11 +1775,11 @@ def gui_main(folder, diagnostic=False):
         good = nok == 0 and not anomalies
         band = tk.Frame(win, bg="#1E7B3A" if good else "#B54708", padx=20, pady=14)
         band.pack(fill="x")
-        head_txt = ("✔ Tout est conforme : %d PDF vérifiés" % len(checks)) if good else \
-            ("⚠ %d PDF à vérifier, %d anomalie(s) dans le dossier" % (nok, len(anomalies)))
+        head_txt = ("✔ Tout est conforme : %d pièces vérifiées" % len(checks)) if good else \
+            ("⚠ %d pièce(s) à vérifier, %d anomalie(s) dans le dossier" % (nok, len(anomalies)))
         tk.Label(band, text=head_txt, font=(FONT, 15, "bold"), fg="white", bg=band["bg"]).pack(anchor="w")
         tk.Label(band, text="Fichier présent · nom = PieceRef exacte du FEC · contenu identique (empreinte SHA-256 avant/après) · "
-                 "montant, date et tiers relus dans le PDF", font=(FONT, 9), fg="#F0F4F8", bg=band["bg"]).pack(anchor="w")
+                 "montant, date et tiers relus dans la pièce (note de frais : somme des tickets)", font=(FONT, 9), fg="#F0F4F8", bg=band["bg"]).pack(anchor="w")
         cols = ("f", "ex", "nom", "cont", "mt", "dt", "ti", "res")
         tv = ttk.Treeview(win, columns=cols, show="headings", height=12)
         for c, t, w in (("f", "Fichier", 230), ("ex", "Présent", 80), ("nom", "Nom = PieceRef", 140),
@@ -1353,7 +1801,7 @@ def gui_main(folder, diagnostic=False):
         low = tk.Frame(win, bg=BG, padx=20)
         low.pack(fill="x")
         lines = ["Anomalies dans le dossier : " + ("aucune" if not anomalies else "")] + ["  • " + a for a in anomalies]
-        lines.append("Factures (achats/ventes) du FEC sans PDF : " +
+        lines.append("Factures (achats/ventes) du FEC sans pièce : " +
                      ("aucune" if not missing else "%d — %s" % (len(missing), ", ".join(missing[:30]) + (" …" if len(missing) > 30 else ""))))
         tk.Label(low, text="\n".join(lines), font=(FONT, 10), fg=TEXT, bg=BG, justify="left", anchor="w",
                  wraplength=1060).pack(fill="x")
@@ -1379,20 +1827,25 @@ def gui_main(folder, diagnostic=False):
         items = [r for r in an["results"] if r["selected"]]
         if not items:
             return
-        ex = "\n".join("  %s  →  %s" % (r["pdf"]["file"], r["new"]) for r in items[:8])
+        ex = "\n".join("  %s  →  %s%s" % (r["pdf"]["file"], r["new"], " (réuni)" if r.get("group") else "")
+                       for r in items[:8])
         more = "\n  … et %d autres" % (len(items) - 8) if len(items) > 8 else ""
-        if not messagebox.askyesno(APP, "Renommer %d PDF ?\n\n%s%s\n\nUn journal permet d'annuler." % (len(items), ex, more)):
+        ng = len({id(r["group"]) for r in items if r.get("group")})
+        extra = ("\n\n%d note(s) de frais : les tickets sont réunis dans un nouveau PDF ; les originaux sont gardés, "
+                 "renommés regroupe_…" % ng) if ng else ""
+        if not messagebox.askyesno(APP, "Traiter %d pièces ?\n\n%s%s%s\n\nUn journal permet d'annuler." % (
+                len(items), ex, more, extra)):
             return
         try:
             journal, done, skipped = apply_renames(folder, items)
         except SecurityBlock as e:
             messagebox.showerror(APP, "Arrêt de sécurité : %s" % e)
             return
-        msg = "%d PDF renommés." % done
+        msg = "%d pièces traitées." % done
         if skipped:
             msg += "\n%d ignorés (un fichier porte déjà ce nom)." % skipped
         messagebox.showinfo(APP, msg + "\n\nJournal : " + os.path.basename(journal) +
-                            "\n\nLe contrôle de conformité va maintenant relire chaque PDF renommé.")
+                            "\n\nLe contrôle de conformité va maintenant relire chaque pièce renommée.")
         start_controle(journal)
 
     def do_undo():
@@ -1427,6 +1880,7 @@ def gui_main(folder, diagnostic=False):
     btn_rescan.configure(command=start_analysis)
     btn_ctrl.configure(command=start_controle)
     root.refmatch_controle = start_controle        # accès pour les tests automatiques
+    root.refmatch_state, root.refmatch_apply, root.refmatch_fill = state, do_apply, fill
     root.after(200, start_analysis)
     root.mainloop()
 
