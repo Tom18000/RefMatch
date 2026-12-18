@@ -163,7 +163,7 @@ def csv_safe(v):
     return "'" + v if v[:1] in ("=", "+", "-", "@", "\t", "\r") else v
 
 APP = "RefMatch"
-VERSION = "2.2"
+VERSION = "3.1"
 
 # --------------------------------------------------------------------------
 # Configuration
@@ -819,8 +819,8 @@ def ask(q):
         return ""
 
 
-LEVELS = {"certain": 3, "probable": 2, "faible": 1, "ambigu": 0}
-LVL_TXT = {"certain": "Certain", "probable": "Probable", "faible": "Faible", "ambigu": "Ambigu"}
+LEVELS = {"valide": 4, "certain": 3, "probable": 2, "faible": 1, "ambigu": 0}
+LVL_TXT = {"valide": "Validé", "certain": "Certain", "probable": "Probable", "faible": "Faible", "ambigu": "Ambigu"}
 
 
 def list_pdfs(folder):
@@ -845,6 +845,102 @@ def piece_info(f, text, how, words):
             "dates": dates_in(text), "dates_fz": dates_fuzzy(text) if ocr else set(),
             "key": key_amounts(text), "receipt": bool(RECEIPT_RE.search(n)),
             "words": set(n.split()), "compact": n.replace(" ", ""), "fname": norm(f)}
+
+
+def fec_candidates(pdf, entries, cfg, k=8, query=None, free=None):
+    """Lignes du FEC à proposer pour une pièce, avec les critères qui concordent ou non.
+    Sans requête : les k meilleures (montant, date, nom, référence). Avec requête : recherche libre
+    dans PieceRef, tiers, libellés, montant (« 45,50 ») et date (« 08/01/2026 »)."""
+    out = []
+    tol = cfg.get("tolerance_jours", 0)
+    q = norm(query or "")
+    for e in entries:
+        if q:
+            hay = norm(" ".join([e["PieceRef"], e["EcritureNum"], e["JournalCode"], e["tiers_affiche"], " ".join(e["libelles"]),
+                                 money(e["ttc"]), e["date"].strftime("%d/%m/%Y") if e["date"] else ""]))
+            if not all(t in hay for t in q.split()):
+                continue
+        amount = bool(e["ttc"]) and e["ttc"] in pdf["amounts"]
+        date = bool(e["date"]) and any(abs((d - e["date"]).days) <= tol for d in pdf["dates"] | pdf.get("dates_fz", set()))
+        toks = e["tokens"]
+        ratio = (sum(1 for t in toks if t in pdf["words"] or t in pdf["fname"] or (len(t) >= 5 and t in pdf["compact"]))
+                 / len(toks)) if toks else 0.0
+        ref = bool(e["PieceRef"]) and len(norm(e["PieceRef"]).replace(" ", "")) >= 4 and \
+            norm(e["PieceRef"]).replace(" ", "") in pdf["compact"]
+        pts = (40 if amount else 0) + (30 if date else 0) + int(30 * ratio) + (20 if ref else 0) + \
+            (5 if e["has_charge_produit"] else 0)
+        if not q and pts < 30 and free is None:
+            continue
+        if free is not None and id(e) not in free:
+            continue
+        out.append({"entry": e, "amount": amount, "date": date, "name_ratio": ratio, "ref": ref, "points": pts})
+    out.sort(key=lambda c: (-c["points"], natkey(c["entry"]["PieceRef"])))
+    return out[:200 if q else (30 if free is not None else k)]
+
+
+def fec_match_query(e, query):
+    """Recherche type Ctrl+F dans une écriture. Chaque mot doit être trouvé. Un nombre est comparé au TTC
+    quel que soit le format (45,5 / 45.50 / 45,50 € / 1 234,56 ; « 45 » trouve 45,00 à 45,99), une date
+    à la date de pièce (08/01/2026, 8/1/26, 2026-01-08, 08/01 ou 01/2026), le reste au texte
+    (PieceRef, n° d'écriture, journal, tiers, libellés)."""
+    q = (query or "").strip()
+    if not q:
+        return True
+    hay = norm(" ".join([e["PieceRef"], e["EcritureNum"], e["JournalCode"], e["tiers_affiche"], " ".join(e["libelles"])]))
+    hay_c = hay.replace(" ", "")
+    # montants écrits avec espaces des milliers : on les recolle avant de découper
+    q = re.sub(r"(?<=\d) (?=\d{3}(?:[.,]\d{1,2})?(?:\D|$))", "", q.replace("€", " ").replace("\u00a0", " "))
+    for tok in q.split():
+        t = tok.strip(",;")
+        m = re.fullmatch(r"(\d+)(?:[.,](\d{1,2}))?", t)
+        if m and e["ttc"]:
+            euros, dec = int(m.group(1)), m.group(2)
+            if dec is not None:
+                if e["ttc"] == euros * 100 + int(dec.ljust(2, "0")):
+                    continue
+            elif e["ttc"] // 100 == euros:
+                continue
+        d = e["date"]
+        if d and re.fullmatch(r"(19|20)\d\d", t) and int(t) == d.year:    # année seule : « 2026 »
+            continue
+        if d and re.fullmatch(r"[\d/.\-]+", t) and any(c in t for c in "/.-"):
+            parts = [x for x in re.split(r"[/.\-]", t) if x]
+            try:
+                nums = [int(x) for x in parts]
+                if len(parts) == 3 and len(parts[0]) == 4:
+                    ok = (nums[0], nums[1], nums[2]) == (d.year, d.month, d.day)
+                elif len(parts) == 3:
+                    ok = (nums[0], nums[1], nums[2] % 100) == (d.day, d.month, d.year % 100)
+                elif len(parts) == 2 and len(parts[1]) == 4:
+                    ok = (nums[0], nums[1]) == (d.month, d.year)
+                elif len(parts) == 2:
+                    ok = (nums[0], nums[1]) == (d.day, d.month)
+                else:
+                    ok = False
+            except ValueError:
+                ok = False
+            if ok:
+                continue
+        n = norm(t)
+        if n and (n in hay or n.replace(" ", "") in hay_c):
+            continue
+        return False
+    return True
+
+
+def score_entry(pdf, e, cfg):
+    """Critères d'une écriture face à une pièce (pour l'affichage et le tri)."""
+    tol = cfg.get("tolerance_jours", 0)
+    amount = bool(e["ttc"]) and e["ttc"] in pdf["amounts"]
+    date = bool(e["date"]) and any(abs((d - e["date"]).days) <= tol for d in pdf["dates"] | pdf.get("dates_fz", set()))
+    toks = e["tokens"]
+    ratio = (sum(1 for t in toks if t in pdf["words"] or t in pdf["fname"] or (len(t) >= 5 and t in pdf["compact"]))
+             / len(toks)) if toks else 0.0
+    ref = bool(e["PieceRef"]) and len(norm(e["PieceRef"]).replace(" ", "")) >= 4 and \
+        norm(e["PieceRef"]).replace(" ", "") in pdf["compact"]
+    pts = (40 if amount else 0) + (30 if date else 0) + int(30 * ratio) + (20 if ref else 0) + \
+        (5 if e["has_charge_produit"] else 0)
+    return {"entry": e, "amount": amount, "date": date, "name_ratio": ratio, "ref": ref, "points": pts}
 
 
 def group_tickets(entries, pdfs, results, cfg, files):
@@ -1036,7 +1132,7 @@ def sha256_file(path):
 
 
 JOURNAL_HEAD = ["ancien_nom", "nouveau_nom", "action", "EcritureNum", "PieceRef", "date_fec", "JournalCode", "sha256",
-                "pdf_regroupe", "montant_ticket"]
+                "pdf_regroupe", "montant_ticket", "origine"]
 
 
 def merge_to_pdf(folder, members, dst):
@@ -1090,7 +1186,8 @@ def apply_renames(folder, items):
             digest = sha256_file(src)          # empreinte AVANT renommage
             os.rename(src, dst)
             w.writerow([r["pdf"]["file"], r["new"], "renomme", e["EcritureNum"], e["PieceRef"],
-                        e["date"].isoformat() if e["date"] else "", e["JournalCode"], digest])
+                        e["date"].isoformat() if e["date"] else "", e["JournalCode"], digest, "", "",
+                        "manuel" if r.get("status") == "valide" else "auto"])
             fh.flush()
             done += 1
         for g in groups.values():
@@ -1208,7 +1305,12 @@ def controle(folder, journal, cfg, progress=None):
             c["notes"].append("écriture introuvable dans le FEC")
         crit = [c["existe"], c["nom_exact"], c["contenu"] is not False, c["montant"], c["date"] or c["tiers"]]
         c["ok"] = all(bool(x) for x in crit) and c["contenu"] is not None
-        if c["ok"] and r["action"] != "cree" and not (c["date"] and c["tiers"]):
+        if r.get("origine") == "manuel":
+            # rattachement choisi par l'utilisateur : on vérifie le fichier, la relecture n'est qu'indicative
+            c["ok"] = bool(c["existe"] and c["nom_exact"] and c["contenu"])
+            c["notes"].append("rattachement validé à la main" +
+                              ("" if c["montant"] and (c["date"] or c["tiers"]) else " (montant/date non relus automatiquement)"))
+        if c["ok"] and r["action"] != "cree" and r.get("origine") != "manuel" and not (c["date"] and c["tiers"]):
             c["notes"].append("date ou tiers non relu : vérifier visuellement")
         checks.append(c)
 
@@ -1338,7 +1440,7 @@ def gui_main(folder, diagnostic=False):
             pass
 
     NAVY, ACCENT, BG, CARD, MUTED, TEXT = "#14213D", "#2F6FED", "#F4F6FA", "#FFFFFF", "#6B7280", "#111827"
-    COLORS = {"certain": ("#E7F6EC", "#1E7B3A"), "probable": ("#FFF6E0", "#9A6700"),
+    COLORS = {"valide": ("#E3EEFF", "#1D4ED8"), "certain": ("#E7F6EC", "#1E7B3A"), "probable": ("#FFF6E0", "#9A6700"),
               "ambigu": ("#FDECEC", "#B42318"), "aucun": ("#F1F2F4", "#6B7280"), "fait": ("#EAF1FF", "#2F6FED")}
     FONT = "Segoe UI" if os.name == "nt" else "DejaVu Sans"
 
@@ -1374,8 +1476,13 @@ def gui_main(folder, diagnostic=False):
 
     sub = tk.Frame(root, bg=BG, padx=24, pady=10)
     sub.pack(fill="x")
+    st.configure("Review.TButton", font=(FONT, 10, "bold"), foreground="white", background="#B54708",
+                 padding=(14, 6), borderwidth=0)
+    st.map("Review.TButton", background=[("disabled", "#E7C9A9"), ("active", "#93370D")])
+    btn_review = ttk.Button(sub, text="Pièces à vérifier", style="Review.TButton")
+    btn_review.pack(side="right")
     info = tk.Label(sub, text="Dossier : " + folder, font=(FONT, 9), fg=MUTED, bg=BG, anchor="w")
-    info.pack(fill="x")
+    info.pack(side="left", fill="x", expand=True)
 
     # ---- cartes de synthèse
     cards = tk.Frame(root, bg=BG, padx=18)
@@ -1410,7 +1517,7 @@ def gui_main(folder, diagnostic=False):
     tree.pack(side="left", fill="both", expand=True)
     sb.pack(side="right", fill="y")
 
-    detail = tk.Label(root, text="Survolez une ligne pour voir l'aperçu (montant, date, nom). Cliquez sur la case ✓ pour ajouter ou retirer une pièce. Double-clic : ouvrir la pièce (PDF ou photo).",
+    detail = tk.Label(root, text="Survolez une ligne pour voir l'aperçu (montant, date, nom). Cliquez sur la case ✓ pour ajouter ou retirer une pièce. Double-clic : pièce incertaine → vérification avec le FEC ; sinon ouvre la pièce.",
                       font=(FONT, 9), fg=MUTED, bg=BG, anchor="w", justify="left", padx=24, wraplength=1200)
     detail.pack(fill="x")
 
@@ -1429,6 +1536,7 @@ def gui_main(folder, diagnostic=False):
     btn_ctrl.pack(side="right", padx=(0, 8))
     btn_rescan = ttk.Button(bar, text="Réanalyser", style="Ghost.TButton")
     btn_rescan.pack(side="right")
+
     left = tk.Frame(bar, bg=CARD)
     left.pack(side="left", fill="x", expand=True)
     status = tk.Label(left, text="", font=(FONT, 9), fg=MUTED, bg=CARD, anchor="w")
@@ -1441,7 +1549,7 @@ def gui_main(folder, diagnostic=False):
 
     def set_busy(b):
         state["busy"] = b
-        for w in (btn_apply, btn_undo, btn_report, btn_rescan, btn_ctrl):
+        for w in (btn_apply, btn_undo, btn_report, btn_rescan, btn_ctrl, btn_review):
             w.state(["disabled"] if b else ["!disabled"])
         if not b:
             refresh_buttons()
@@ -1501,6 +1609,11 @@ def gui_main(folder, diagnostic=False):
             if r["action"] != "deja_bon_nom":
                 c[r["status"] if r["status"] in c else "probable"] += 1
         c["aucun"] = sum(1 for p in an["unmatched"] if not p.get("named_ref"))
+        c["certain"] += c["valide"]
+        lst = review_list()
+        nrev = sum(1 for p in lst if not p.get("ignored") and (result_of(p) or {}).get("status") != "valide")
+        btn_review.configure(text="Pièces à vérifier : %d  ▶" % nrev)
+        btn_review.state(["!disabled"] if lst and not state["busy"] else ["disabled"])
         for k in ("certain", "probable", "ambigu", "aucun"):
             card_vals[k].configure(text=str(c[k]))
         refresh_buttons()
@@ -1552,6 +1665,9 @@ def gui_main(folder, diagnostic=False):
 
     def on_double(ev):
         r = state["rows"].get(tree.identify_row(ev.y))
+        if r and not state["busy"] and any(p is r["pdf"] for p in review_list()):
+            open_review(r["pdf"]["file"])      # pièce incertaine : on ouvre la vérification avec le FEC
+            return
         if r:
             try:
                 os.startfile(os.path.join(folder, r["pdf"]["file"]))
@@ -1814,6 +1930,339 @@ def gui_main(folder, diagnostic=False):
         win.transient(root)
         win.lift()
 
+    # ---- v3 : validation à la main des pièces non certaines
+    def review_list():
+        an = state["an"]
+        if not an:
+            return []
+        items = [r["pdf"] for r in an["results"]
+                 if not r.get("group") and r["action"] != "deja_bon_nom" and (r["status"] == "valide" or not r["selected"])]
+        items += [p for p in an["unmatched"] if not p.get("named_ref")]
+        return sorted(items, key=lambda p: natkey(p["file"]))
+
+    def result_of(p):
+        return next((r for r in state["an"]["results"] if r["pdf"] is p and not r.get("group")), None)
+
+    def open_review(start_file=None):
+        """Pièces non certaines à gauche, aperçu au centre, FEC complet à droite avec recherche type Ctrl+F.
+        On relie la pièce choisie à une ligne du FEC ; rien n'est renommé avant « Renommer la sélection »."""
+        items = review_list()
+        if not items or state["busy"]:
+            return
+        hide_preview()
+        cfg = load_config(folder)
+        entries = state["an"]["entries"]
+        rv = {"p": None, "rows": {}, "imgs": [], "scores": {}}
+        win = tk.Toplevel(root)
+        win.title("%s : pièces à vérifier et FEC" % APP)
+        sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
+        win.geometry("%dx%d+10+10" % (min(sw - 20, 1600), min(sh - 80, 880)))
+        win.configure(bg=BG)
+        band = tk.Frame(win, bg="#B54708", padx=18, pady=8)
+        band.pack(fill="x")
+        title = tk.Label(band, text="Pièces à vérifier", font=(FONT, 14, "bold"), fg="white", bg="#B54708", anchor="w")
+        title.pack(fill="x")
+        tk.Label(band, text="1. Choisissez une pièce à gauche.  2. Cherchez la ligne dans le FEC (Ctrl+F : montant, date, "
+                 "tiers, PieceRef).  3. « Relier » (ou double-clic).  Rien n'est renommé avant « Renommer la sélection ».",
+                 font=(FONT, 9), fg="#FFF1E6", bg="#B54708", anchor="w").pack(fill="x")
+        btns = tk.Frame(win, bg=CARD, padx=14, pady=8, highlightthickness=1, highlightbackground="#E3E7EE")
+        btns.pack(fill="x", side="bottom")
+        hint = tk.Label(win, text="", font=(FONT, 10, "bold"), fg="#1D4ED8", bg=BG, anchor="w", justify="left", padx=14)
+        hint.pack(fill="x", side="bottom")
+        pane = ttk.PanedWindow(win, orient="horizontal")
+        pane.pack(fill="both", expand=True, padx=10, pady=8)
+
+        # -- colonne 1 : pièces incertaines
+        c1 = tk.Frame(pane, bg=BG)
+        tk.Label(c1, text="Pièces non certaines", font=(FONT, 10, "bold"), fg=TEXT, bg=BG, anchor="w").pack(fill="x")
+        lt = ttk.Treeview(c1, columns=("f", "e"), show="headings", selectmode="browse")
+        lt.heading("f", text="Pièce")
+        lt.heading("e", text="État")
+        lt.column("f", width=170, anchor="w")
+        lt.column("e", width=150, anchor="w")
+        for key in ("valide", "probable", "ambigu", "aucun", "certain"):
+            lt.tag_configure(key, background=COLORS[key][0])
+        lt.tag_configure("ign", foreground=MUTED)
+        lt.pack(fill="both", expand=True, pady=(4, 0))
+        pane.add(c1, weight=1)
+
+        # -- colonne 2 : aperçu
+        c2 = tk.Frame(pane, bg=BG)
+        cur_lbl = tk.Label(c2, text="", font=(FONT, 9), fg=TEXT, bg=BG, anchor="w", justify="left", wraplength=400)
+        cur_lbl.pack(fill="x")
+        img_lbl = tk.Label(c2, bg=CARD, bd=1, relief="solid")
+        img_lbl.pack(anchor="n", pady=(4, 0))
+        pane.add(c2, weight=1)
+
+        # -- colonne 3 : FEC complet
+        c3 = tk.Frame(pane, bg=BG)
+        sr = tk.Frame(c3, bg=BG)
+        sr.pack(fill="x")
+        tk.Label(sr, text="Rechercher (Ctrl+F) :", font=(FONT, 9, "bold"), fg=TEXT, bg=BG).pack(side="left")
+        qvar = tk.StringVar()
+        qent = ttk.Entry(sr, textvariable=qvar, width=34)
+        qent.pack(side="left", padx=6)
+        ttk.Button(sr, text="Effacer", style="Ghost.TButton", command=lambda: (qvar.set(""), refresh_fec())).pack(side="left")
+        fr = tk.Frame(c3, bg=BG)
+        fr.pack(fill="x", pady=(4, 0))
+        tk.Label(fr, text="Journal :", font=(FONT, 9), fg=MUTED, bg=BG).pack(side="left")
+        jvar = tk.StringVar(value="Tous")
+        jcb = ttk.Combobox(fr, textvariable=jvar, width=8, state="readonly",
+                           values=["Tous"] + sorted({e["JournalCode"] for e in entries}))
+        jcb.pack(side="left", padx=(4, 10))
+        free_var = tk.BooleanVar(value=True)
+        av_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(fr, text="Masquer les lignes qui ont déjà une pièce", variable=free_var,
+                        command=lambda: refresh_fec()).pack(side="left")
+        ttk.Checkbutton(fr, text="Achats / ventes seulement", variable=av_var,
+                        command=lambda: refresh_fec()).pack(side="left", padx=10)
+        count_lbl = tk.Label(fr, text="", font=(FONT, 9), fg=MUTED, bg=BG)
+        count_lbl.pack(side="right")
+        cols = ("ref", "j", "num", "date", "tiers", "ttc", "mt", "dt", "nom", "lien")
+        ft = ttk.Treeview(c3, columns=cols, show="headings", selectmode="browse")
+        for c, t, w, anc in (("ref", "PieceRef", 120, "w"), ("j", "Jnl", 45, "center"), ("num", "N° écriture", 95, "w"),
+                             ("date", "Date", 85, "center"), ("tiers", "Tiers / libellé", 200, "w"),
+                             ("ttc", "TTC", 90, "e"), ("mt", "Montant", 70, "center"), ("dt", "Date", 50, "center"),
+                             ("nom", "Nom", 55, "center"), ("lien", "Pièce liée", 150, "w")):
+            ft.heading(c, text=t)
+            ft.column(c, width=w, anchor=anc, stretch=c in ("tiers", "lien"))
+        ft.tag_configure("top", background=COLORS["certain"][0])
+        ft.tag_configure("mid", background=COLORS["probable"][0])
+        ft.tag_configure("pris", foreground=MUTED)
+        fsb = ttk.Scrollbar(c3, orient="vertical", command=ft.yview)
+        ft.configure(yscrollcommand=fsb.set)
+        ft.pack(side="left", fill="both", expand=True, pady=(6, 0))
+        fsb.pack(side="left", fill="y", pady=(6, 0))
+        pane.add(c3, weight=3)
+
+        def linked():
+            """écriture -> pièce déjà liée (sélection en cours, déjà nommée, ou fichier portant la PieceRef)"""
+            out = {}
+            for r in state["an"]["results"]:
+                if r["selected"] or r["action"] == "deja_bon_nom":
+                    out[id(r["entry"])] = r["new"] if r["selected"] else r["pdf"]["file"]
+            stems = {os.path.splitext(f)[0]: f for f in os.listdir(folder)}
+            for e in entries:
+                if id(e) not in out and e["PieceRef"] in stems:
+                    out[id(e)] = stems[e["PieceRef"]]
+            return out
+
+        def etat(p):
+            r = result_of(p)
+            if p.get("ignored"):
+                return "Ignorée", "ign"
+            if r and r["status"] == "valide":
+                return "Reliée : " + r["entry"]["PieceRef"], "valide"
+            if r:
+                return LVL_TXT[r["status"]] + " ? " + r["entry"]["PieceRef"], "ambigu" if r["status"] == "ambigu" else "probable"
+            return "Aucune proposition", "aucun"
+
+        def fill_list(select=None):
+            lt.delete(*lt.get_children())
+            for k, p in enumerate(items):
+                txt, tag = etat(p)
+                lt.insert("", "end", iid=str(k), values=(p["file"], txt), tags=(tag,))
+            if select is not None:
+                lt.selection_set(str(select))
+                lt.see(str(select))
+
+        def draw(p, entry):
+            try:
+                zones = locate(p["boxes_src"], entry) if entry else {}
+                pno = next((z[0] for z in zones.values() if z), 0)
+                page = page_image(p["file"], pno).copy()
+            except Exception:
+                img_lbl.configure(image="", text="Aperçu impossible")
+                return
+            W, H = page.size
+            d = ImageDraw.Draw(page)
+            for key, z in zones.items():
+                if z and z[0] == pno:
+                    d.rectangle((z[1] * W - 6, z[2] * H - 6, z[3] * W + 6, z[4] * H + 6), outline=ZC[key], width=6)
+            buf = io.BytesIO()
+            fit(page, 400, max(300, win.winfo_height() - 220)).save(buf, "PNG")
+            ph = tk.PhotoImage(data=base64.b64encode(buf.getvalue()))
+            rv["imgs"] = [ph]
+            img_lbl.configure(image=ph)
+
+        def refresh_fec(*_):
+            ft.delete(*ft.get_children())
+            rv["rows"].clear()
+            p = rv["p"]
+            q = qvar.get()
+            lk = linked()
+            r = result_of(p) if p else None
+            rows = []
+            for e in entries:
+                if jvar.get() != "Tous" and e["JournalCode"] != jvar.get():
+                    continue
+                if av_var.get() and not e["has_charge_produit"]:
+                    continue
+                mine = r is not None and r["entry"] is e
+                if free_var.get() and id(e) in lk and not mine and not q.strip():
+                    continue
+                if not fec_match_query(e, q):
+                    continue
+                sc = rv["scores"].get(id(e)) if p else None
+                rows.append((sc, e, mine))
+            rows.sort(key=lambda x: (-(x[0]["points"] if x[0] else 0), x[1]["date"] or dt.date.min, natkey(x[1]["PieceRef"])))
+            ic = lambda v: "✔" if v else "·"
+            for k, (sc, e, mine) in enumerate(rows[:3000]):
+                lien = lk.get(id(e), "")
+                if mine and r["status"] == "valide":
+                    lien = "← cette pièce"
+                tag = "pris" if lien and not mine else (
+                    "top" if sc and sc["amount"] and (sc["date"] or sc["name_ratio"] >= 0.5)
+                    else ("mid" if sc and (sc["amount"] or sc["points"] >= 30) else ""))
+                ft.insert("", "end", iid=str(k), tags=(tag,), values=(
+                    e["PieceRef"], e["JournalCode"], e["EcritureNum"], e["date"].strftime("%d/%m/%Y") if e["date"] else "",
+                    e["tiers_affiche"], money(e["ttc"]) + " €", ic(sc and sc["amount"]), ic(sc and sc["date"]),
+                    ("%d %%" % int(sc["name_ratio"] * 100)) if sc else "", lien))
+                rv["rows"][str(k)] = (e, sc)
+            count_lbl.configure(text="%d ligne(s)%s" % (len(rows), " (3000 affichées)" if len(rows) > 3000 else ""))
+            kids = ft.get_children()
+            if kids:
+                ft.selection_set(kids[0])
+                ft.focus(kids[0])
+                ft.see(kids[0])
+            else:
+                hint.configure(text="Aucune ligne. Essayez un autre montant (45,50), une date (08/01/2026) ou un nom.")
+
+        def on_piece(_ev=None):
+            sel = lt.selection()
+            if not sel:
+                return
+            p = items[int(sel[0])]
+            rv["p"] = p
+            rv["scores"] = {id(e): score_entry(p, e, cfg) for e in entries}
+            txt, _ = etat(p)
+            title.configure(text="Pièce %d / %d : %s" % (int(sel[0]) + 1, len(items), p["file"]))
+            cur_lbl.configure(text="%s  ·  Lecture : %s  ·  Montants lus : %s" % (
+                txt, p["how"], ", ".join(money(a) for a in sorted(p["key"] or p["amounts"])[:6]) or "aucun"))
+            refresh_fec()
+
+        def on_fec(_ev=None):
+            sel = ft.selection()
+            p = rv["p"]
+            if not sel or not p:
+                return
+            e, sc = rv["rows"][sel[0]]
+            draw(p, e)
+            new = target_name(e, cfg, ext_of(p["file"]))
+            hint.configure(text="Relier ⇒ %s sera renommé %s   (écriture %s %s · %s · %s €)" % (
+                p["file"], new, e["JournalCode"], e["EcritureNum"], e["tiers_affiche"], money(e["ttc"])))
+
+        def taken_names(r_self):
+            t = {f.lower() for f in os.listdir(folder)}
+            for r in state["an"]["results"]:
+                if r is not r_self and r["selected"] and r["new"]:
+                    t.add(r["new"].lower())
+            return t
+
+        def link(_ev=None):
+            sel, p = ft.selection(), rv["p"]
+            if not sel or not p:
+                return
+            e, sc = rv["rows"][sel[0]]
+            sc = sc or score_entry(p, e, cfg)
+            an = state["an"]
+            others = [x for x in an["results"] if x["selected"] and x["entry"] is e and x["pdf"] is not p]
+            if others:
+                if not messagebox.askyesno(APP, "La ligne %s est déjà reliée à %s.\n\nLa lui retirer et la relier à %s ?"
+                                           % (e["PieceRef"], ", ".join(x["pdf"]["file"] for x in others), p["file"]),
+                                           parent=win):
+                    return
+                for x in others:
+                    x["selected"] = False
+                    if x.get("group"):
+                        x["group"]["selected"] = False
+                    else:    # la pièce qui perd la ligne redevient « à vérifier » (plus affichée comme reliée)
+                        x.update(status="faible", action="a_verifier",
+                                 note="Ligne %s reprise à la main par %s." % (e["PieceRef"], p["file"]))
+            r = result_of(p)
+            if r is None:
+                r = {"pdf": p}
+                an["results"].append(r)
+                if p in an["unmatched"]:
+                    an["unmatched"].remove(p)
+            p.pop("ignored", None)
+            r.update(entry=e, status="valide", note="Rattachement validé à la main (fenêtre « Pièces à vérifier »).",
+                     s={"points": sc["points"], "level": "valide", "date_ok": sc["date"], "name_ratio": sc["name_ratio"],
+                        "ref_ok": sc["ref"], "key": False})
+            try:
+                r["zones"] = locate(p["boxes_src"], e)
+            except Exception:
+                r["zones"] = {"montant": None, "date": None, "nom": None}
+            new = target_name(e, cfg, ext_of(p["file"]))
+            if new.lower() == p["file"].lower():
+                r.update(new=new, selected=False, action="deja_bon_nom")
+            else:
+                base, ext = os.path.splitext(new)
+                taken, k = taken_names(r), 2
+                taken.discard(p["file"].lower())
+                if new.lower() in taken:
+                    messagebox.showwarning(APP, "Une pièce s'appelle déjà %s dans le dossier : ce rattachement créerait "
+                                           "un doublon. Vérifiez laquelle des deux est la bonne." % new, parent=win)
+                    while new.lower() in taken:
+                        new = "%s_%d%s" % (base, k, ext)
+                        k += 1
+                r.update(new=new, selected=True, action="a_renommer")
+            fill()
+            go_next()
+
+        def ignore():
+            p = rv["p"]
+            if not p:
+                return
+            p["ignored"] = True
+            r = result_of(p)
+            if r:
+                r["selected"] = False
+                if r["status"] == "valide":
+                    r.update(status="faible", action="a_verifier", note="Rattachement retiré à la main.")
+            fill()
+            go_next()
+
+        def go_next():
+            i = items.index(rv["p"])
+            rest = [k for k in list(range(i + 1, len(items))) + list(range(0, i))
+                    if not items[k].get("ignored") and (result_of(items[k]) or {}).get("status") != "valide"]
+            fill_list(rest[0] if rest else i)
+            if rest:
+                on_piece()
+            else:
+                on_piece()
+                hint.configure(text="Toutes les pièces sont traitées. Fermez puis cliquez sur « Renommer la sélection » : "
+                                    "le contrôle de conformité suivra.")
+
+        def focus_search(_ev=None):
+            qent.focus_set()
+            qent.select_range(0, "end")
+            return "break"
+
+        lt.bind("<<TreeviewSelect>>", on_piece)
+        ft.bind("<<TreeviewSelect>>", on_fec)
+        ft.bind("<Double-1>", link)
+        ft.bind("<Return>", link)
+        qent.bind("<KeyRelease>", lambda _e: refresh_fec())
+        qent.bind("<Return>", lambda _e: (ft.focus_set(), "break")[1])
+        jcb.bind("<<ComboboxSelected>>", refresh_fec)
+        for seq in ("<Control-f>", "<Control-F>"):
+            win.bind(seq, focus_search)
+        ttk.Button(btns, text="Fermer", style="Ghost.TButton", command=win.destroy).pack(side="right")
+        ttk.Button(btns, text="Relier la pièce à cette ligne ✔", style="Primary.TButton", command=link).pack(side="right", padx=8)
+        ttk.Button(btns, text="Ignorer la pièce", style="Ghost.TButton", command=ignore).pack(side="right")
+        ttk.Button(btns, text="Ouvrir la pièce", style="Ghost.TButton",
+                   command=lambda: rv["p"] and os.startfile(os.path.join(folder, rv["p"]["file"]))).pack(side="left")
+        win.transient(root)
+        start = next((k for k, p in enumerate(items) if p["file"] == start_file), 0) if start_file else 0
+        fill_list(start)
+        on_piece()
+        win.lift()
+        root.refmatch_review = (win, ft, link, ignore, qvar, refresh_fec)    # accès pour les tests automatiques
+
+    btn_review.configure(command=open_review)
+
     def start_analysis():
         hide_preview()
         page_cache.clear()
@@ -1881,6 +2330,7 @@ def gui_main(folder, diagnostic=False):
     btn_ctrl.configure(command=start_controle)
     root.refmatch_controle = start_controle        # accès pour les tests automatiques
     root.refmatch_state, root.refmatch_apply, root.refmatch_fill = state, do_apply, fill
+    root.refmatch_open_review = open_review
     root.after(200, start_analysis)
     root.mainloop()
 

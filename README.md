@@ -6,6 +6,14 @@ Renomme les pièces comptables d'un dossier (factures, tickets) avec la PieceRef
 
 Mode d'emploi : [LISEZ-MOI.md](LISEZ-MOI.md) · Sécurité : [SECURITE.md](SECURITE.md) · Empreintes : [EMPREINTES_SHA256.txt](EMPREINTES_SHA256.txt)
 
+## RefMatch v3 (3.1)
+Ajoute une fenêtre de vérification des pièces incertaines.
+- Liste des pièces non certaines, aperçu, et FEC complet côte à côte
+- Propositions classées, avec ✔ quand montant, date ou nom concordent
+- Recherche Ctrl+F dans le FEC par montant, date, tiers, PieceRef ou n° d'écriture
+- Rattachement manuel en un clic, marqué « manuel » dans le journal et le contrôle
+- Corrections : recherche par année seule, affichage d'une pièce dont la ligne est reprise
+
 ## RefMatch v2 (2.2)
 Ajoute la prise en charge des tickets (restaurant, carburant, péage).
 - Photos JPG, PNG et TIFF lues directement

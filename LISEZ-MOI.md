@@ -1,5 +1,5 @@
-# RefMatch v2 (version 2.2, factures + tickets) : mode d'emploi
-La fenêtre affiche « RefMatch 2.2 ». La version précédente, pour les seules factures PDF, est RefMatch v1 (2.1).
+# RefMatch v3 (version 3.1, factures + tickets + vérification avec le FEC) : mode d'emploi
+La fenêtre affiche « RefMatch 3.1 ». Tout ce que fait la v2 est inchangé ; la v3 ajoute la fenêtre « Pièces à vérifier ».
 
 RefMatch renomme les pièces d'un dossier (factures PDF, tickets scannés ou photographiés) avec la **PieceRef**
 de leur écriture dans le FEC, pour que le logiciel comptable (ACD…) les lie automatiquement à l'import.
@@ -24,6 +24,24 @@ de leur écriture dans le FEC, pour que le logiciel comptable (ACD…) les lie a
 
 Double-clic sur une ligne : ouvre la pièce. Réglages : `refmatch.ini` (créé au premier lancement dans le dossier).
 Une photo garde son extension : `IMG_1234.jpg` devient `TCK-002.jpg`.
+
+## Nouveau en v3 : « Pièces à vérifier »
+Le bouton orange **Pièces à vérifier : N ▶** (en haut à droite), ou un **double-clic** sur une ligne incertaine,
+ouvre une fenêtre en trois colonnes :
+1. **À gauche** : toutes les pièces qui ne sont pas certaines (probables, ambiguës, sans correspondance), avec leur état.
+2. **Au centre** : l'aperçu de la pièce ; la ligne du FEC sélectionnée y est encadrée (montant en vert, date en bleu, nom en violet).
+3. **À droite** : **le FEC complet**, une ligne par écriture (PieceRef, journal, n°, date, tiers, TTC), trié avec les
+   meilleures propositions en tête (vert : montant + date ou nom ; orange : montant seul) et les critères ✔ / · pour la pièce choisie.
+   - **Recherche (Ctrl+F)**, à la frappe. Montant dans tous les formats : `45,5`, `45.50`, `1 234,56 €`, ou `45` pour 45,00 à 45,99.
+     Date : `08/01/2026`, `8/1/26`, `2026-01-08`, `08/01` ou `01/2026`. Texte : tiers, PieceRef, n° d'écriture, libellé.
+     Plusieurs mots se combinent : `esso 60` = ESSO et 60 €.
+   - **Filtres** : journal, « Masquer les lignes qui ont déjà une pièce » (coché par défaut), « Achats / ventes seulement ».
+   - **Relier la pièce à cette ligne ✔** (ou double-clic, ou Entrée) : la pièce passe en « Validé » (bleu) et se coche.
+     Si la ligne était déjà reliée à une autre pièce, RefMatch demande avant de la lui retirer.
+   - **Ignorer la pièce** : elle ne sera pas renommée.
+
+Rien n'est renommé dans cette fenêtre. Fermez-la, puis **Renommer la sélection** : le contrôle de conformité suit,
+et les pièces reliées à la main y sont marquées « rattachement validé à la main ».
 
 ## Tickets de restaurant, de carburant, de péage…
 - Les photos et scans de tickets thermiques passent par une lecture renforcée (plusieurs versions retouchées de l'image :
@@ -85,3 +103,8 @@ les PDF de notes de frais validées, et, pendant l'exécution seulement, le sous
 - `RefMatch.exe --diagnostic` : enregistre le texte lu dans chaque pièce (`diagnostic_lecture_pdf.txt`).
 
 Sécurité : voir `SECURITE.md`. L'exe n'est pas signé : au premier lancement, Windows peut afficher « Windows a protégé votre ordinateur » → « Informations complémentaires » → « Exécuter quand même ».
+
+## Changements 3.1 (18/12/2026)
+- Recherche Ctrl+F : une année seule (« 2026 ») trouve maintenant les écritures de cette année.
+- Si vous reliez une ligne déjà reliée à une autre pièce (après confirmation), l'autre pièce repasse en
+  « à vérifier » au lieu de rester affichée « Reliée ». Elle n'était déjà plus renommée en 3.0 : seul l'affichage était trompeur.
