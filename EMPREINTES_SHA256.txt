@@ -1,6 +1,6 @@
-RefMatch v2 (version 2.2) - empreintes SHA-256
-RefMatch.exe (non signe)          d5348700666d0b09b2452f054587e20d6a64e5603e5bb95f6390db550246f64c
+RefMatch v3 (version 3.1) - empreintes SHA-256
+RefMatch.exe (non signe)          91183c890ec3cca466c9f46320a7eae9f8fd66d203557e1eb1883720b36f4117
   dont lanceur (launcher.c)       f5244627d789e08adb147eb83a2c9a4a605e41a36454950d41315fbc015053bb
-  dont moteur embarque (zip)      bb7843b1053bc32f9f59a8580bc9ff7d8f1c25467dfaaeb39371759a5ea58eae
+  dont moteur embarque (zip)      359e76f93bbfd764fb65a3c21bd7f19935aa9d36392c2f9276afd60f90f6846e
 Verification : PowerShell > Get-FileHash .\RefMatch.exe -Algorithm SHA256
 Detail des composants : code_source\COMPOSANTS_ET_EMPREINTES.md
