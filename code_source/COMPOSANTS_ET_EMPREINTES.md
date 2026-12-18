@@ -11,4 +11,4 @@
 | github.com/tesseract-ocr/tessdata_best | fra.traineddata | `907743d98915c91a3906dfbf6e48b97598346698fe53aaa797e1a064ffcac913` |
 | compilé depuis curl_stub.c (mingw-w64) | libcurl-e0fdbb063f598a8667e1c1cab385f36f.dll | `3909e1475761a56808f76d315f0eb7bdbf064de7d02a429ebe709a7f72145b83` |
 | compilé depuis launcher.c (mingw-w64) | lanceur (début de RefMatch.exe) | `f5244627d789e08adb147eb83a2c9a4a605e41a36454950d41315fbc015053bb` |
-| assemblé | moteur embarqué (zip, vérifié à chaque lancement) | `d67d059d6f0194c33593a56850d002fd154b0ed620d24a9c86e93028b23c4285` |
+| assemblé | moteur embarqué (zip, vérifié à chaque lancement) | `bb7843b1053bc32f9f59a8580bc9ff7d8f1c25467dfaaeb39371759a5ea58eae` |
