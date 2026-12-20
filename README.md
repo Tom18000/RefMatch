@@ -5,13 +5,23 @@ Renomme les pièces comptables d'un dossier (factures, tickets) avec la PieceRef
 ## Télécharger
 | Version | Contenu | Zip |
 |---|---|---|
-| **v3 (3.1)** — recommandée | factures + tickets + fenêtre de vérification avec le FEC | [RefMatch_v3.zip](https://github.com/Tom18000/RefMatch/raw/main/telecharger/RefMatch_v3.zip) |
+| **v4 (4.0)** — recommandée | v3 avec la nouvelle présentation | [RefMatch_v4.zip](https://github.com/Tom18000/RefMatch/raw/main/telecharger/RefMatch_v4.zip) |
+| v3 (3.1) | factures + tickets + fenêtre de vérification avec le FEC | [RefMatch_v3.zip](https://github.com/Tom18000/RefMatch/raw/main/telecharger/RefMatch_v3.zip) |
 | v2 (2.2) | factures + tickets | [RefMatch_v2.zip](https://github.com/Tom18000/RefMatch/raw/main/telecharger/RefMatch_v2.zip) |
 | v1 (2.1) | factures PDF seules (validée sous Windows) | [RefMatch_v1.zip](https://github.com/Tom18000/RefMatch/raw/main/telecharger/RefMatch_v1.zip) |
 
-Chaque zip contient l'exe Windows, le code source complet, le mode d'emploi et la note de sécurité. Le code de chaque version est aussi dans l'historique du dépôt (commits « RefMatch v1 », « v2 », « v3 »).
+Chaque zip contient l'exe Windows, le code source complet, le mode d'emploi et la note de sécurité.
 
 Mode d'emploi : [LISEZ-MOI.md](LISEZ-MOI.md) · Sécurité : [SECURITE.md](SECURITE.md) · Empreintes : [EMPREINTES_SHA256.txt](EMPREINTES_SHA256.txt)
+
+## RefMatch v4 (4.0)
+Nouvelle présentation, même moteur que la v3.
+- Fond bleu nuit à grandes diagonales, titres en vert d'eau, texte blanc
+- Pastilles arrondies, petits libellés en majuscules espacées, accent orange pour les pièces à vérifier
+- Compteurs du dossier en colonnes (certains, à valider, ambigus, sans correspondance, sélectionnés)
+- Même style pour la fenêtre principale, l'aperçu au survol, « Pièces à vérifier » et le contrôle
+- Police Poppins (licence libre SIL OFL) intégrée à l'exe, chargée seulement pendant l'exécution : rien n'est installé
+- Aucun changement dans le rapprochement, le renommage, le contrôle ou la sécurité (20/20 et 30/30 factures, 0 renommage faux)
 
 ## RefMatch v3 (3.1)
 Ajoute une fenêtre de vérification des pièces incertaines.
@@ -37,4 +47,4 @@ Renomme chaque PDF de facture selon la PieceRef du FEC pour l'import dans ACD.
 - Journal pour annuler le renommage
 - Validé sur 20/20 et 30/30 factures
 
-> Les v2 et v3 ont été testées sous Linux avec les mêmes bibliothèques ; la v1 a été validée sous Windows.
+> La v1 a été validée sous Windows ; les v2, v3 et v4 ont été testées sous Linux avec les mêmes bibliothèques.

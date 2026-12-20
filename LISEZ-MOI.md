@@ -1,5 +1,5 @@
-# RefMatch v3 (version 3.1, factures + tickets + vérification avec le FEC) : mode d'emploi
-La fenêtre affiche « RefMatch 3.1 ». Tout ce que fait la v2 est inchangé ; la v3 ajoute la fenêtre « Pièces à vérifier ».
+# RefMatch v4 (version 4.0, factures + tickets + vérification avec le FEC) : mode d'emploi
+La fenêtre affiche « RefMatch 4.0 ». Tout ce que fait la v3 est inchangé ; la v4 change uniquement la présentation (voir en bas).
 
 RefMatch renomme les pièces d'un dossier (factures PDF, tickets scannés ou photographiés) avec la **PieceRef**
 de leur écriture dans le FEC, pour que le logiciel comptable (ACD…) les lie automatiquement à l'import.
@@ -108,3 +108,9 @@ Sécurité : voir `SECURITE.md`. L'exe n'est pas signé : au premier lancement, 
 - Recherche Ctrl+F : une année seule (« 2026 ») trouve maintenant les écritures de cette année.
 - Si vous reliez une ligne déjà reliée à une autre pièce (après confirmation), l'autre pièce repasse en
   « à vérifier » au lieu de rester affichée « Reliée ». Elle n'était déjà plus renommée en 3.0 : seul l'affichage était trompeur.
+
+## Nouveautés de la v4 (4.0, 20/12/2026)
+- Nouvelle présentation : fond bleu nuit à diagonales, titres vert d'eau, pastilles arrondies, petits libellés en
+  majuscules espacées, accent orange, police Poppins (fournie dans l'exe, rien n'est installé sur le PC).
+- Même présentation pour la fenêtre principale, l'aperçu au survol, « Pièces à vérifier » et le contrôle.
+- Aucun changement dans le rapprochement, le renommage, le contrôle ou la sécurité.

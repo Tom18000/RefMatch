@@ -1,7 +1,7 @@
-# RefMatch v3 (version 3.1) : note de sécurité (à destination d'un service informatique)
+# RefMatch v4 (version 4.0) : note de sécurité (à destination d'un service informatique)
 
 **Empreinte SHA-256 de RefMatch.exe tel que livré (non signé) :**
-`91183c890ec3cca466c9f46320a7eae9f8fd66d203557e1eb1883720b36f4117`
+`bdc263f2a53a70052069a15480b8d430a0a34cffaa384255c4eb1e8bc9dd053d`
 Contrôle : `Get-FileHash .\RefMatch.exe -Algorithm SHA256` (PowerShell). L'exe n'est pas signé (Authenticode).
 
 ## 1. Ce que fait le programme
@@ -39,6 +39,7 @@ Recompilation : `code_source/COMPILER.md`.
 - Le lanceur restreint la recherche de DLL à System32 ; `tar.exe` (décompression) est appelé par son chemin absolu dans System32.
 - Python est lancé en mode isolé (`-I -B`) : variables PYTHON* ignorées, dossier courant hors des chemins d'import, aucun fichier .pyc écrit. Le dossier courant est retiré de la recherche de DLL. Un `.py` ou `.dll` déposé dans le dossier des pièces n'est donc jamais chargé.
 - Les DLL Python et Tcl/Tk portent la signature Authenticode de la Python Software Foundation (vérifiée lors de la construction).
+- Police de l'interface (Poppins, licence libre SIL OFL, fichiers dans `app/fonts`, empreintes dans `code_source/COMPOSANTS_ET_EMPREINTES.md`) : chargée en mémoire pour le seul processus RefMatch (`AddFontResourceExW` avec `FR_PRIVATE`), avant la pose du verrou. Rien n'est installé ni copié dans Windows ; elle disparaît à la fermeture.
 
 ## 6. Fichiers d'entrée hostiles
 Pièces de plus de 50 Mo et images de plus de 60 mégapixels ignorées ; 10 pages lues au maximum (5 en OCR). Les cellules CSV commençant par `= + - @` sont neutralisées
@@ -54,7 +55,7 @@ fichiers .pdf, .csv et images (.jpg, .jpeg, .png, .tif, .tiff, .bmp, .webp) sont
 - Lire un PDF revient à analyser un fichier potentiellement piégé : pdfium (moteur PDF de Chrome) et pypdf sont maintenus, mais une faille inconnue n'est jamais exclue. Ne traiter que des pièces de provenance connue.
 - Pendant l'exécution, un processus ayant déjà les droits de l'utilisateur pourrait modifier les fichiers du sous-dossier temporaire (après la vérification d'empreinte). Cela ne donne aucun droit supplémentaire à cet attaquant.
 - **L'empreinte SHA-256 prouve que le fichier est identique à celui livré, pas qu'il est sûr** : elle ne vaut que si elle est comparée à une valeur obtenue par un canal de confiance.
-- Tests : le moteur a été testé sous Linux avec les mêmes versions ; l'exe Windows a été testé par l'utilisateur (versions 1.x) ; l'interface 2.1 (dont le contrôle après renommage) a été utilisée par l'utilisateur sous Windows ; les ajouts 2.2 (tickets, photos, notes de frais) et 3.x (fenêtre « Pièces à vérifier ») ont été testés sous Linux avec les mêmes bibliothèques, pas encore sous Windows. La fenêtre « Pièces à vérifier » ne fait que lire le FEC déjà chargé et préparer des renommages : elle n'écrit rien elle-même.
+- Tests : le moteur a été testé sous Linux avec les mêmes versions ; l'exe Windows a été testé par l'utilisateur (versions 1.x) ; l'interface 2.1 (dont le contrôle après renommage) a été utilisée par l'utilisateur sous Windows ; les ajouts 2.2 (tickets, photos, notes de frais), 3.x (fenêtre « Pièces à vérifier ») et 4.0 (présentation) ont été testés sous Linux avec les mêmes bibliothèques, pas encore sous Windows. La fenêtre « Pièces à vérifier » ne fait que lire le FEC déjà chargé et préparer des renommages : elle n'écrit rien elle-même.
 
 ## 9. Autoriser RefMatch sur un parc (recommandé)
 - Règle AppLocker / WDAC / antivirus **par empreinte** (SHA-256 ci-dessus).

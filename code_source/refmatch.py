@@ -94,6 +94,19 @@ def _check(event, args):
             raise SecurityBlock("renommage hors du dossier refusé")
 
 
+def load_private_fonts():
+    """Police de l'interface (Poppins, licence SIL OFL) fournie dans app/fonts. Elle est chargée en mémoire
+    pour ce seul processus (FR_PRIVATE) : rien n'est installé ni copié dans Windows."""
+    d = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fonts")
+    try:
+        import ctypes
+        for f in sorted(os.listdir(d)):
+            if f.lower().endswith(".ttf"):
+                ctypes.windll.gdi32.AddFontResourceExW(os.path.join(d, f), 0x10, 0)   # 0x10 = FR_PRIVATE
+    except Exception:
+        pass
+
+
 def install_guards(folder):
     """Verrouille le processus. Un audit hook Python ne peut plus être retiré une fois posé."""
     _GUARD["folder"] = _real(folder)
@@ -103,12 +116,13 @@ def install_guards(folder):
             ctypes.windll.kernel32.SetDllDirectoryW("")
         except Exception:
             pass
+        load_private_fonts()
     # charge les bibliothèques de lecture avant le verrou (elles importent des modules
     # système au démarrage) ; ensuite, plus aucun module réseau ne peut être chargé
     for mod in ("pypdf", "pypdfium2", "PIL.Image", "PIL.ImageDraw", "PIL.PngImagePlugin", "tesserocr",
                 "PIL.ImageOps", "PIL.ImageFilter", "PIL.ImageChops", "PIL.ImageEnhance", "PIL.PdfImagePlugin",
                 "PIL.JpegImagePlugin", "PIL.TiffImagePlugin", "PIL.BmpImagePlugin", "PIL.WebPImagePlugin",
-                "itertools", "tkinter", "tkinter.ttk", "tkinter.messagebox", "queue", "threading", "base64", "io"):
+                "itertools", "tkinter", "tkinter.ttk", "tkinter.messagebox", "tkinter.font", "queue", "threading", "base64", "io"):
         try:
             __import__(mod)
         except Exception:
@@ -163,7 +177,7 @@ def csv_safe(v):
     return "'" + v if v[:1] in ("=", "+", "-", "@", "\t", "\r") else v
 
 APP = "RefMatch"
-VERSION = "3.1"
+VERSION = "4.0"
 
 # --------------------------------------------------------------------------
 # Configuration
@@ -1439,110 +1453,289 @@ def gui_main(folder, diagnostic=False):
         except Exception:
             pass
 
-    NAVY, ACCENT, BG, CARD, MUTED, TEXT = "#14213D", "#2F6FED", "#F4F6FA", "#FFFFFF", "#6B7280", "#111827"
-    COLORS = {"valide": ("#E3EEFF", "#1D4ED8"), "certain": ("#E7F6EC", "#1E7B3A"), "probable": ("#FFF6E0", "#9A6700"),
-              "ambigu": ("#FDECEC", "#B42318"), "aucun": ("#F1F2F4", "#6B7280"), "fait": ("#EAF1FF", "#2F6FED")}
-    FONT = "Segoe UI" if os.name == "nt" else "DejaVu Sans"
+    # ---- charte graphique : bleu nuit, vert d'eau, accent orange, police Poppins (embarquée)
+    NAVY, BG, CARD, LINE = "#1C2C42", "#15233A", "#1A2A40", "#2C3F57"
+    TEAL, TEAL_D, ORANGE, RED, BLUE = "#5DBE9F", "#4AA588", "#E9A23B", "#E5786A", "#8AB8F0"
+    TEXT, MUTED, LABEL, ACCENT = "#FFFFFF", "#9FB0C2", "#B7C3D0", TEAL
+    COLORS = {"valide": ("#1E3452", BLUE), "certain": ("#16333A", TEAL), "probable": ("#352F24", ORANGE),
+              "ambigu": ("#3E2631", RED), "aucun": ("#1B293C", MUTED), "fait": ("#1F3148", "#C9D5E3")}
 
     root = tk.Tk()
     root.title("%s %s" % (APP, VERSION))
-    root.geometry("1280x780")
-    root.minsize(1000, 620)
+    root.geometry("1280x800")
+    root.minsize(1040, 640)
     root.configure(bg=BG)
+
+    import tkinter.font as tkfont
+    fams = set(tkfont.families(root))
+    FONT = "Poppins" if "Poppins" in fams else ("Segoe UI" if os.name == "nt" else "DejaVu Sans")
+    SEMI = ("Poppins SemiBold", "normal") if "Poppins SemiBold" in fams else (FONT, "bold")
+
+    def F(size, w="normal"):
+        if w == "semi":
+            return (SEMI[0], size, SEMI[1])
+        return (FONT, size, w)
+
+    def caps(t):
+        """Petits libellés en majuscules espacées, comme sur la maquette."""
+        return "  ".join(" ".join(word) for word in t.upper().split())
+
+    # pastilles arrondies (dessinées en 4x puis réduites : bords lissés)
+    from PIL import Image as _Im, ImageDraw as _Dr
+    import base64 as _b64
+    import io as _io
+    _keep = []
+
+    def pill_img(fill, outline=None, h=36, r=None, bg=None):
+        k, w = 4, h * 2
+        r = h // 2 if r is None else r
+        im = _Im.new("RGBA", (w * k, h * k), bg or (0, 0, 0, 0))
+        d = _Dr.Draw(im)
+        d.rounded_rectangle((0, 0, w * k - 1, h * k - 1), radius=r * k, fill=fill,
+                            outline=outline, width=(2 * k if outline else 0))
+        im = im.resize((w, h), _Im.LANCZOS)
+        buf = _io.BytesIO()
+        im.save(buf, "PNG")
+        ph = tk.PhotoImage(data=_b64.b64encode(buf.getvalue()), master=root)
+        _keep.append(ph)
+        return ph
 
     st = ttk.Style(root)
     st.theme_use("clam")
-    st.configure(".", font=(FONT, 10), background=BG, foreground=TEXT)
-    st.configure("Treeview", rowheight=30, font=(FONT, 10), background=CARD, fieldbackground=CARD, borderwidth=0)
-    st.configure("Treeview.Heading", font=(FONT, 10, "bold"), background="#E9EDF5", foreground=TEXT,
-                 relief="flat", padding=(8, 6))
-    st.map("Treeview", background=[("selected", "#CFE0FF")], foreground=[("selected", TEXT)])
-    st.configure("Primary.TButton", font=(FONT, 11, "bold"), foreground="white", background=ACCENT,
-                 padding=(18, 9), borderwidth=0)
-    st.map("Primary.TButton", background=[("disabled", "#A9BFEF"), ("active", "#2459C4")])
-    st.configure("Ghost.TButton", font=(FONT, 10), background=CARD, foreground=TEXT, padding=(14, 8),
-                 bordercolor="#D5DAE3", borderwidth=1)
-    st.map("Ghost.TButton", background=[("active", "#EEF2F8")])
-    st.configure("TProgressbar", troughcolor="#E5E9F0", background=ACCENT, thickness=6, borderwidth=0)
+    st.configure(".", font=F(10), background=BG, foreground=TEXT, bordercolor=LINE, lightcolor=BG, darkcolor=BG,
+                 troughcolor=BG, focuscolor=TEAL, selectbackground="#2C5E5A", selectforeground=TEXT,
+                 fieldbackground=CARD, insertcolor=TEXT, arrowcolor=MUTED)
+    st.configure("Treeview", rowheight=32, font=F(10), background=CARD, fieldbackground=CARD, foreground=TEXT,
+                 borderwidth=0, relief="flat")
+    st.configure("Treeview.Heading", font=F(8, "semi"), background=NAVY, foreground=TEAL, relief="flat",
+                 padding=(8, 8), borderwidth=0, lightcolor=NAVY, darkcolor=NAVY, bordercolor=NAVY)
+    st.map("Treeview.Heading", background=[("active", "#22354E")])
+    st.map("Treeview", background=[("selected", "#2C5E5A")], foreground=[("selected", TEXT)])
+    st.layout("Treeview", [("Treeview.treearea", {"sticky": "nswe"})])
+    for nm, fill, fg, hov, dis in (("Primary", TEAL, "#0E1C2B", "#74CDB0", "#2F5A55"),
+                                    ("Review", ORANGE, "#1B1406", "#F2B75E", "#5A4628"),
+                                    ("Ghost", CARD, TEXT, "#22354E", CARD)):
+        outline = LINE if nm == "Ghost" else None
+        n, a, d_ = pill_img(fill, outline), pill_img(hov, outline), pill_img(dis, outline)
+        st.element_create(nm + ".pill", "image", n, ("disabled", d_), ("pressed", a), ("active", a),
+                          border=(17, 17), padding=0, sticky="nsew")
+        st.layout(nm + ".TButton", [(nm + ".pill", {"sticky": "nsew", "children": [
+            ("Button.padding", {"sticky": "nsew", "children": [("Button.label", {"sticky": "nsew"})]})]})])
+        st.configure(nm + ".TButton", font=F(10, "semi") if nm != "Ghost" else F(10), foreground=fg,
+                     background=BG, padding=(18, 7), anchor="center")
+        st.map(nm + ".TButton", foreground=[("disabled", "#7E8C9C" if nm != "Ghost" else "#5E6E80")],
+               background=[("disabled", BG), ("active", BG), ("pressed", BG)])
+    st.configure("Primary.TButton", padding=(22, 8))
+    st.configure("TProgressbar", troughcolor="#24364D", background=TEAL, thickness=6, borderwidth=0,
+                 lightcolor=TEAL, darkcolor=TEAL, bordercolor=NAVY)
+    st.configure("Vertical.TScrollbar", background=LINE, troughcolor=CARD, bordercolor=CARD, arrowcolor=MUTED,
+                 lightcolor=LINE, darkcolor=LINE, gripcount=0)
+    st.map("Vertical.TScrollbar", background=[("active", "#3B5470")])
+    st.configure("TEntry", fieldbackground=CARD, foreground=TEXT, bordercolor=LINE, lightcolor=CARD,
+                 insertcolor=TEXT, padding=6)
+    st.map("TEntry", bordercolor=[("focus", TEAL)])
+    st.configure("TCombobox", fieldbackground=CARD, background=CARD, foreground=TEXT, arrowcolor=TEAL,
+                 bordercolor=LINE, lightcolor=CARD, darkcolor=CARD, padding=4)
+    st.map("TCombobox", fieldbackground=[("readonly", CARD)], foreground=[("readonly", TEXT)],
+           selectbackground=[("readonly", CARD)], selectforeground=[("readonly", TEXT)])
+    root.option_add("*TCombobox*Listbox.background", CARD)
+    root.option_add("*TCombobox*Listbox.foreground", TEXT)
+    root.option_add("*TCombobox*Listbox.selectBackground", "#2C5E5A")
+    root.option_add("*TCombobox*Listbox.font", F(10))
+    st.configure("TCheckbutton", background=BG, foreground=TEXT, indicatorbackground=CARD,
+                 indicatorforeground=TEAL, upperbordercolor=LINE, lowerbordercolor=LINE, font=F(9))
+    st.map("TCheckbutton", background=[("active", BG)], indicatorbackground=[("selected", CARD)])
+    st.configure("TPanedwindow", background=BG)
+    st.configure("Sash", sashthickness=8, background=BG, bordercolor=BG, lightcolor=BG)
+
+    def hero(parent, height, draw_content):
+        """Bandeau à fond dégradé bleu nuit et grandes diagonales, comme la maquette."""
+        cv = tk.Canvas(parent, height=height, bg=BG, highlightthickness=0, bd=0)
+        cv._img = None
+
+        def paint(_ev=None):
+            w = max(cv.winfo_width(), 200)
+            h = height
+            base = _Im.new("RGB", (2, 2))
+            base.putpixel((0, 0), (0x22, 0x34, 0x4E)); base.putpixel((1, 0), (0x1A, 0x2B, 0x43))
+            base.putpixel((0, 1), (0x1A, 0x2A, 0x41)); base.putpixel((1, 1), (0x15, 0x23, 0x3A))
+            im = base.resize((w, h), _Im.BILINEAR)
+            ov = _Im.new("RGBA", (w, h), (0, 0, 0, 0))
+            d = _Dr.Draw(ov)
+            for x0, wd, a in ((-0.10, 0.22, 16), (0.30, 0.10, 10), (0.62, 0.30, 12), (0.95, 0.12, 9)):
+                X, W = x0 * w, wd * w
+                d.polygon([(X, h), (X + W, h), (X + W + h * 1.4, 0), (X + h * 1.4, 0)], fill=(255, 255, 255, a))
+            im = _Im.alpha_composite(im.convert("RGBA"), ov).convert("RGB")
+            buf = _io.BytesIO()
+            im.save(buf, "PNG")
+            cv._img = tk.PhotoImage(data=_b64.b64encode(buf.getvalue()), master=cv)
+            cv.delete("all")
+            cv.create_image(0, 0, image=cv._img, anchor="nw")
+            draw_content(cv, w, h)
+
+        cv.bind("<Configure>", paint)
+        return cv
+
+    def rich_title(cv, x, y, parts, size=24):
+        """Titre en deux couleurs : partie vert d'eau puis partie blanche."""
+        for txt, col in parts:
+            it = cv.create_text(x, y, text=txt, fill=col, font=F(size, "bold"), anchor="w")
+            x = cv.bbox(it)[2]
+        return x
+
+    def pill(cv, x, y, text, filled=True, color=TEAL, anchor="w"):
+        """Pastille arrondie dessinée dans un canevas ; renvoie sa largeur."""
+        t = cv.create_text(0, 0, text=text, font=F(8, "semi"), fill="#0E1C2B" if filled else color, anchor="w")
+        x0, y0, x1, y1 = cv.bbox(t)
+        w, h = (x1 - x0) + 30, 26
+        if anchor == "e":
+            x -= w
+        r = h / 2
+        fc = color if filled else "#20344B"
+        cv.create_oval(x, y - r, x + h, y + r, fill=fc, outline=fc)
+        cv.create_oval(x + w - h, y - r, x + w, y + r, fill=fc, outline=fc)
+        cv.create_rectangle(x + r, y - r, x + w - r, y + r, fill=fc, outline=fc)
+        cv.tag_raise(t)
+        cv.coords(t, x + 15, y)
+        return w
 
     # ---- en-tête
-    head = tk.Frame(root, bg=NAVY, padx=24, pady=16)
-    head.pack(fill="x")
-    tk.Label(head, text=APP, font=(FONT, 20, "bold"), fg="white", bg=NAVY).pack(side="left")
-    tk.Label(head, text="  Rapprochement des pièces avec le FEC", font=(FONT, 11), fg="#C8D3EA",
-             bg=NAVY).pack(side="left", pady=(8, 0))
-    tk.Label(head, text="  100 % local · hors ligne  ", font=(FONT, 9, "bold"), fg="#14213D",
-             bg="#BFE9CC", padx=6, pady=3).pack(side="right")
+    head_state = {"fec": "", "n": ""}
 
-    sub = tk.Frame(root, bg=BG, padx=24, pady=10)
+    def draw_head(cv, w, h):
+        cv.create_text(28, 26, text=caps(APP), font=F(9, "semi"), fill=TEXT, anchor="w")
+        cv.create_text(w - 28, 26, text="◆  " + caps("100 % local · hors ligne"), font=F(9, "semi"),
+                       fill=TEAL, anchor="e")
+        rich_title(cv, 26, 74, (("Rapprochement", TEAL), (" des pièces avec le FEC", TEXT)), size=24)
+        cv.create_text(28, 118, text=caps("Pièces renommées selon la PieceRef pour l'import"),
+                       font=F(8, "semi"), fill=LABEL, anchor="w")
+        x = 28
+        if head_state["fec"]:
+            x += pill(cv, x + 0, 150, caps("FEC")) + 8
+            x += pill(cv, x, 150, head_state["fec"], filled=False) + 8
+            pill(cv, x, 150, head_state["n"], filled=False)
+        else:
+            pill(cv, x, 150, caps("Analyse en cours"), filled=False)
+
+    head = hero(root, 178, draw_head)
+    head.pack(fill="x")
+
+    sub = tk.Frame(root, bg=BG, padx=26, pady=8)
     sub.pack(fill="x")
-    st.configure("Review.TButton", font=(FONT, 10, "bold"), foreground="white", background="#B54708",
-                 padding=(14, 6), borderwidth=0)
-    st.map("Review.TButton", background=[("disabled", "#E7C9A9"), ("active", "#93370D")])
     btn_review = ttk.Button(sub, text="Pièces à vérifier", style="Review.TButton")
     btn_review.pack(side="right")
-    info = tk.Label(sub, text="Dossier : " + folder, font=(FONT, 9), fg=MUTED, bg=BG, anchor="w")
+    info = tk.Label(sub, text="Dossier : " + folder, font=F(9), fg=MUTED, bg=BG, anchor="w")
     info.pack(side="left", fill="x", expand=True)
+    _info_cfg = info.configure
 
-    # ---- cartes de synthèse
-    cards = tk.Frame(root, bg=BG, padx=18)
-    cards.pack(fill="x")
+    def _info_set(**kw):      # le texte « Dossier · FEC · écritures » alimente aussi les pastilles de l'en-tête
+        t = kw.get("text", "")
+        m = re.search(r"FEC : (.+?) \((\d+) écritures\)\s+(\d+) pièces", t)
+        if m:
+            head_state.update(fec=m.group(1), n="%s écritures  ·  %s pièces" % (m.group(2), m.group(3)))
+            head.event_generate("<Configure>")
+            kw["text"] = "Dossier : " + folder
+        _info_cfg(**kw)
+    info.configure = _info_set
+
+    # ---- synthèse : un panneau arrondi en colonnes, comme le « calendrier » de la maquette
     card_vals = {}
-    for key, title in (("certain", "Certains"), ("probable", "À valider"), ("ambigu", "Ambigus"),
-                       ("aucun", "Sans correspondance"), ("fait", "Sélectionnés")):
-        bgc, fgc = COLORS[key]
-        f = tk.Frame(cards, bg=CARD, highlightthickness=1, highlightbackground="#E3E7EE", padx=16, pady=10)
-        f.pack(side="left", padx=6, pady=6, fill="x", expand=True)
-        tk.Frame(f, bg=fgc, width=4, height=38).pack(side="left", padx=(0, 12))
-        v = tk.Label(f, text="–", font=(FONT, 20, "bold"), fg=fgc, bg=CARD)
-        v.pack(side="left")
-        tk.Label(f, text="  " + title, font=(FONT, 10), fg=MUTED, bg=CARD).pack(side="left", pady=(8, 0))
-        card_vals[key] = v
+    SUM = (("certain", "Certains", "rattachées au FEC", TEAL), ("probable", "À valider", "proposition à confirmer", ORANGE),
+           ("ambigu", "Ambigus", "plusieurs lignes possibles", RED), ("aucun", "Sans correspondance", "à relier à la main", LABEL),
+           ("fait", "Sélectionnés", "seront renommées", BLUE))
+    summ = tk.Canvas(root, height=122, bg=BG, highlightthickness=0, bd=0)
+    summ.pack(fill="x", padx=24, pady=(2, 6))
+    sum_vals = {k: "–" for k, *_ in SUM}
+
+    class _Val:
+        def __init__(self, k):
+            self.k = k
+
+        def configure(self, text=""):
+            sum_vals[self.k] = text
+            draw_summary()
+
+    def draw_summary(_ev=None):
+        cv = summ
+        cv.delete("all")
+        w, h = max(cv.winfo_width(), 400), 122
+        r = 12
+        x0, y0, x1, y1 = 1, 1, w - 2, h - 2
+        pts = [x0 + r, y0, x1 - r, y0, x1, y0, x1, y0 + r, x1, y1 - r, x1, y1, x1 - r, y1, x0 + r, y1, x0, y1,
+               x0, y1 - r, x0, y0 + r, x0, y0]
+        cv.create_polygon(pts, smooth=True, fill=CARD, outline=LINE)
+        cv.create_text(22, 22, text=caps("Le dossier"), font=F(8, "semi"), fill=LABEL, anchor="w")
+        cw = (w - 44) / len(SUM)
+        for i, (k, t, sub_t, col) in enumerate(SUM):
+            x = 22 + i * cw
+            cv.create_line(x, 42, x, 106, fill="#2F4A66", width=2)
+            cv.create_text(x + 16, 50, text=caps(t), font=F(8, "semi"), fill=col, anchor="w")
+            cv.create_text(x + 16, 78, text=sum_vals[k], font=F(18, "bold"), fill=TEXT, anchor="w")
+            cv.create_text(x + 16, 100, text=sub_t, font=F(9), fill=MUTED, anchor="w")
+
+    summ.bind("<Configure>", draw_summary)
+    for k, *_ in SUM:
+        card_vals[k] = _Val(k)
 
     # ---- tableau
-    body = tk.Frame(root, bg=BG, padx=24, pady=8)
+    body = tk.Frame(root, bg=BG, padx=24, pady=4)
     body.pack(fill="both", expand=True)
+    tk.Label(body, text=caps("Pièces du dossier"), font=F(8, "semi"), fg=LABEL, bg=BG, anchor="w").pack(fill="x", pady=(0, 6))
+    tbox = tk.Frame(body, bg=CARD, highlightthickness=1, highlightbackground=LINE)
+    tbox.pack(fill="both", expand=True)
     cols = ("sel", "pdf", "new", "statut", "tiers", "montant", "date", "criteres")
-    tree = ttk.Treeview(body, columns=cols, show="headings", selectmode="browse")
+    tree = ttk.Treeview(tbox, columns=cols, show="headings", selectmode="browse")
     for c, t, w, anc in (("sel", "✓", 44, "center"), ("pdf", "Pièce actuelle", 220, "w"), ("new", "Nouveau nom (PieceRef)", 220, "w"),
-                         ("statut", "Statut", 110, "center"), ("tiers", "Tiers / libellé", 210, "w"),
+                         ("statut", "Statut", 120, "center"), ("tiers", "Tiers / libellé", 210, "w"),
                          ("montant", "TTC", 130, "e"), ("date", "Date FEC", 100, "center"),
                          ("criteres", "Mt · Date · Nom · Réf", 170, "center")):
-        tree.heading(c, text=t)
+        tree.heading(c, text=t.upper() if c != "sel" else t)
         tree.column(c, width=w, anchor=anc, stretch=c in ("pdf", "new", "tiers"))
     for key, (bgc, fgc) in COLORS.items():
         tree.tag_configure(key, background=bgc)
-    sb = ttk.Scrollbar(body, orient="vertical", command=tree.yview)
+    sb = ttk.Scrollbar(tbox, orient="vertical", command=tree.yview)
     tree.configure(yscrollcommand=sb.set)
     tree.pack(side="left", fill="both", expand=True)
     sb.pack(side="right", fill="y")
 
     detail = tk.Label(root, text="Survolez une ligne pour voir l'aperçu (montant, date, nom). Cliquez sur la case ✓ pour ajouter ou retirer une pièce. Double-clic : pièce incertaine → vérification avec le FEC ; sinon ouvre la pièce.",
-                      font=(FONT, 9), fg=MUTED, bg=BG, anchor="w", justify="left", padx=24, wraplength=1200)
+                      font=F(9), fg=MUTED, bg=BG, anchor="w", justify="left", padx=26, pady=4, wraplength=1200)
     detail.pack(fill="x")
 
     # ---- barre d'actions
-    bar = tk.Frame(root, bg=CARD, padx=24, pady=12, highlightthickness=1, highlightbackground="#E3E7EE")
-    bar.pack(fill="x", side="bottom")
-    btn_apply = ttk.Button(bar, text="Renommer la sélection", style="Primary.TButton")
+    bar = tk.Frame(root, bg=NAVY, padx=24, pady=12, highlightthickness=1, highlightbackground=LINE)
+    bar.pack(fill="x", side="bottom", before=head)       # réservée en premier : toujours visible
+    detail.pack_forget()
+    detail.pack(fill="x", side="bottom", before=head)
+    for nm in ("Primary", "Ghost", "Review"):
+        st.configure("Bar%s.TButton" % nm, background=NAVY)
+        st.layout("Bar%s.TButton" % nm, st.layout(nm + ".TButton"))
+        st.configure("Bar%s.TButton" % nm, **{k: st.lookup(nm + ".TButton", k) for k in ("font", "foreground", "padding")})
+        st.map("Bar%s.TButton" % nm, foreground=[("disabled", "#7E8C9C" if nm != "Ghost" else "#5E6E80")],
+               background=[("disabled", NAVY), ("active", NAVY), ("pressed", NAVY)])
+    brow = tk.Frame(bar, bg=NAVY)
+    brow.pack(side="bottom", fill="x")
+    btn_apply = ttk.Button(brow, text="Renommer la sélection", style="BarPrimary.TButton")
     btn_apply.pack(side="right")
-    btn_undo = ttk.Button(bar, text="Annuler le dernier renommage", style="Ghost.TButton")
+    btn_undo = ttk.Button(brow, text="Annuler le dernier renommage", style="BarGhost.TButton")
     btn_undo.pack(side="right", padx=8)
-    btn_report = ttk.Button(bar, text="Ouvrir le rapport", style="Ghost.TButton")
+    btn_report = ttk.Button(brow, text="Ouvrir le rapport", style="BarGhost.TButton")
     btn_report.pack(side="right")
-    btn_folder = ttk.Button(bar, text="Ouvrir le dossier", style="Ghost.TButton")
+    btn_folder = ttk.Button(brow, text="Ouvrir le dossier", style="BarGhost.TButton")
     btn_folder.pack(side="right", padx=8)
-    btn_ctrl = ttk.Button(bar, text="Contrôler", style="Ghost.TButton")
+    btn_ctrl = ttk.Button(brow, text="Contrôler", style="BarGhost.TButton")
     btn_ctrl.pack(side="right", padx=(0, 8))
-    btn_rescan = ttk.Button(bar, text="Réanalyser", style="Ghost.TButton")
+    btn_rescan = ttk.Button(brow, text="Réanalyser", style="BarGhost.TButton")
     btn_rescan.pack(side="right")
 
-    left = tk.Frame(bar, bg=CARD)
-    left.pack(side="left", fill="x", expand=True)
-    status = tk.Label(left, text="", font=(FONT, 9), fg=MUTED, bg=CARD, anchor="w")
+    left = tk.Frame(bar, bg=NAVY)
+    left.pack(side="top", fill="x", pady=(0, 8))
+    status = tk.Label(left, text="", font=F(9), fg=MUTED, bg=NAVY, anchor="w")
     status.pack(fill="x")
-    prog = ttk.Progressbar(left, mode="determinate", length=220)
-    prog.pack(anchor="w", pady=(4, 0))
+    prog = ttk.Progressbar(left, mode="determinate", length=260)
+    prog.pack(side="right")
+    status.pack_forget()
+    status.pack(side="left", fill="x", expand=True)
 
     state = {"an": None, "report": None, "rows": {}, "busy": False}
     q = queue.Queue()
@@ -1682,7 +1875,7 @@ def gui_main(folder, diagnostic=False):
     import base64
     import io
     from PIL import ImageDraw
-    ZC = {"montant": "#1E7B3A", "date": "#2F6FED", "nom": "#8E44AD"}
+    ZC = {"montant": "#2FA37F", "date": "#3B82F6", "nom": "#E08A1E"}
     page_cache = {}
     pv = {"win": None, "iid": None, "job": None, "imgs": []}
 
@@ -1747,22 +1940,22 @@ def gui_main(folder, diagnostic=False):
         W, H = page.size
         win = tk.Toplevel(root)
         win.overrideredirect(True)
-        win.configure(bg="#D5DAE3")
+        win.configure(bg=TEAL)
         pv["win"] = win
-        box = tk.Frame(win, bg=CARD, padx=14, pady=12)
+        box = tk.Frame(win, bg=CARD, padx=16, pady=14)
         box.pack(padx=1, pady=1)
         title = fname + ("" if r.get("none") else "  →  " + (r["new"] or "non renommé"))
-        tk.Label(box, text=title, font=(FONT, 10, "bold"), fg=TEXT, bg=CARD).grid(row=0, column=0, columnspan=2, sticky="w")
+        tk.Label(box, text=title, font=F(10, "semi"), fg=TEXT, bg=CARD).grid(row=0, column=0, columnspan=2, sticky="w")
         thumb = page.copy()
         d = ImageDraw.Draw(thumb)
         for key, z in zones.items():
             if z and z[0] == pno:
                 d.rectangle((z[1] * W - 6, z[2] * H - 6, z[3] * W + 6, z[4] * H + 6), outline=ZC[key], width=6)
-        tk.Label(box, image=photo(fit(thumb, 300, 420)), bg=CARD, bd=1, relief="solid").grid(
+        tk.Label(box, image=photo(fit(thumb, 300, 420)), bg=CARD, bd=0, highlightthickness=1, highlightbackground=LINE).grid(
             row=1, column=0, rowspan=3, padx=(0, 14), pady=(8, 0), sticky="n")
         if r.get("none"):
             tk.Label(box, text="Aucune écriture du FEC ne correspond à cette pièce\n(ou la photo est trop abîmée pour être lue).\nPage entière affichée.",
-                     font=(FONT, 10), fg=MUTED, bg=CARD, justify="left").grid(row=1, column=1, sticky="nw", pady=8)
+                     font=F(10), fg=MUTED, bg=CARD, justify="left").grid(row=1, column=1, sticky="nw", pady=8)
         else:
             e = r["entry"]
             vals = {"montant": ("Montant du ticket : %s € (note de frais %s : %s €)" % (money(r["part"]), e["PieceRef"],
@@ -1776,7 +1969,7 @@ def gui_main(folder, diagnostic=False):
             for i, key in enumerate(("montant", "date", "nom")):
                 f = tk.Frame(box, bg=CARD)
                 f.grid(row=1 + i, column=1, sticky="nw", pady=(8, 0))
-                tk.Label(f, text=vals[key], font=(FONT, 9, "bold"), fg=ZC[key], bg=CARD).pack(anchor="w")
+                tk.Label(f, text=vals[key], font=F(9, "semi"), fg={"montant": TEAL, "date": BLUE, "nom": ORANGE}[key], bg=CARD).pack(anchor="w")
                 z = zones.get(key)
                 if z:
                     pg = thumb if z[0] == pno else page_image(fname, z[0])
@@ -1784,12 +1977,12 @@ def gui_main(folder, diagnostic=False):
                     padx, pady = 0.05 * PW, 0.018 * PH
                     crop = pg.crop((max(0, z[1] * PW - padx), max(0, z[2] * PH - pady),
                                     min(PW, z[3] * PW + padx), min(PH, z[4] * PH + pady)))
-                    tk.Label(f, image=photo(fit(crop, 380, 96)), bg=CARD, bd=2, relief="solid",
-                             highlightthickness=0).pack(anchor="w", pady=(2, 0))
+                    tk.Label(f, image=photo(fit(crop, 380, 96)), bg=CARD, bd=0,
+                             highlightthickness=2, highlightbackground=ZC[key]).pack(anchor="w", pady=(2, 0))
                 else:
                     tk.Label(f, text="Sans objet pour un ticket de note de frais." if r.get("group") and key != "montant"
                              else "Zone non localisée dans la page : regardez la page entière à gauche.",
-                             font=(FONT, 9), fg="#B54708", bg="#FFF6E0", padx=6, pady=4).pack(anchor="w", pady=(2, 0))
+                             font=F(9), fg=ORANGE, bg=COLORS["probable"][0], padx=8, pady=4).pack(anchor="w", pady=(2, 0))
         win.update_idletasks()
         sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
         w, h = win.winfo_reqwidth(), win.winfo_reqheight()
@@ -1886,22 +2079,28 @@ def gui_main(folder, diagnostic=False):
         nok = sum(1 for c in checks if not c["ok"])
         win = tk.Toplevel(root)
         win.title("%s : contrôle après renommage" % APP)
-        win.geometry("1120x640")
+        win.geometry("1160x700")
         win.configure(bg=BG)
         good = nok == 0 and not anomalies
-        band = tk.Frame(win, bg="#1E7B3A" if good else "#B54708", padx=20, pady=14)
-        band.pack(fill="x")
-        head_txt = ("✔ Tout est conforme : %d pièces vérifiées" % len(checks)) if good else \
-            ("⚠ %d pièce(s) à vérifier, %d anomalie(s) dans le dossier" % (nok, len(anomalies)))
-        tk.Label(band, text=head_txt, font=(FONT, 15, "bold"), fg="white", bg=band["bg"]).pack(anchor="w")
-        tk.Label(band, text="Fichier présent · nom = PieceRef exacte du FEC · contenu identique (empreinte SHA-256 avant/après) · "
-                 "montant, date et tiers relus dans la pièce (note de frais : somme des tickets)", font=(FONT, 9), fg="#F0F4F8", bg=band["bg"]).pack(anchor="w")
+        head_txt = ("Tout est conforme", " : %d pièces vérifiées" % len(checks)) if good else \
+            ("%d pièce(s) à vérifier" % nok, ", %d anomalie(s) dans le dossier" % len(anomalies))
+
+        def draw_ctrl(cv, w, h):
+            cv.create_text(24, 24, text=caps("Contrôle après renommage"), font=F(9, "semi"), fill=TEXT, anchor="w")
+            cv.create_text(w - 24, 24, text="◆  " + caps("conforme" if good else "à vérifier"), font=F(9, "semi"),
+                           fill=TEAL if good else ORANGE, anchor="e")
+            rich_title(cv, 22, 66, ((head_txt[0], TEAL if good else ORANGE), (head_txt[1], TEXT)), size=20)
+            x = 24
+            for t in ("Fichier présent", "Nom = PieceRef", "Contenu identique", "Montant · date · tiers relus"):
+                x += pill(cv, x, 108, caps(t), filled=False) + 8
+
+        hero(win, 132, draw_ctrl).pack(fill="x")
         cols = ("f", "ex", "nom", "cont", "mt", "dt", "ti", "res")
         tv = ttk.Treeview(win, columns=cols, show="headings", height=12)
         for c, t, w in (("f", "Fichier", 230), ("ex", "Présent", 80), ("nom", "Nom = PieceRef", 140),
                         ("cont", "Contenu identique", 150), ("mt", "Montant", 85), ("dt", "Date", 70),
                         ("ti", "Tiers", 70), ("res", "Résultat", 260)):
-            tv.heading(c, text=t)
+            tv.heading(c, text=t.upper())
             tv.column(c, width=w, anchor="w" if c in ("f", "res") else "center", stretch=c in ("f", "res"))
         tv.tag_configure("ok", background=COLORS["certain"][0])
         tv.tag_configure("ko", background=COLORS["ambigu"][0])
@@ -1915,18 +2114,18 @@ def gui_main(folder, diagnostic=False):
                       tags=("ok" if c["ok"] else "ko",))
         tv.pack(fill="both", expand=True, padx=20, pady=(14, 6))
         low = tk.Frame(win, bg=BG, padx=20)
-        low.pack(fill="x")
+        low.pack(fill="x", side="bottom", before=tv)
         lines = ["Anomalies dans le dossier : " + ("aucune" if not anomalies else "")] + ["  • " + a for a in anomalies]
         lines.append("Factures (achats/ventes) du FEC sans pièce : " +
                      ("aucune" if not missing else "%d — %s" % (len(missing), ", ".join(missing[:30]) + (" …" if len(missing) > 30 else ""))))
-        tk.Label(low, text="\n".join(lines), font=(FONT, 10), fg=TEXT, bg=BG, justify="left", anchor="w",
+        tk.Label(low, text="\n".join(lines), font=F(10), fg=TEXT, bg=BG, justify="left", anchor="w",
                  wraplength=1060).pack(fill="x")
         btns = tk.Frame(win, bg=BG, padx=20, pady=12)
-        btns.pack(fill="x")
+        btns.pack(fill="x", side="bottom", before=low)
         ttk.Button(btns, text="Fermer", style="Primary.TButton", command=win.destroy).pack(side="right")
         ttk.Button(btns, text="Ouvrir le contrôle (CSV)", style="Ghost.TButton",
                    command=lambda: os.startfile(out)).pack(side="right", padx=8)
-        tk.Label(btns, text="Enregistré : " + os.path.basename(out), font=(FONT, 9), fg=MUTED, bg=BG).pack(side="left")
+        tk.Label(btns, text="Enregistré : " + os.path.basename(out), font=F(9), fg=MUTED, bg=BG).pack(side="left")
         win.transient(root)
         win.lift()
 
@@ -1958,26 +2157,28 @@ def gui_main(folder, diagnostic=False):
         sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
         win.geometry("%dx%d+10+10" % (min(sw - 20, 1600), min(sh - 80, 880)))
         win.configure(bg=BG)
-        band = tk.Frame(win, bg="#B54708", padx=18, pady=8)
+        band = tk.Frame(win, bg=NAVY, padx=22, pady=12, highlightthickness=1, highlightbackground=LINE)
         band.pack(fill="x")
-        title = tk.Label(band, text="Pièces à vérifier", font=(FONT, 14, "bold"), fg="white", bg="#B54708", anchor="w")
+        tk.Label(band, text="◆  " + caps("Vérification avec le FEC"), font=F(8, "semi"), fg=ORANGE, bg=NAVY,
+                 anchor="w").pack(fill="x")
+        title = tk.Label(band, text="Pièces à vérifier", font=F(16, "bold"), fg=TEAL, bg=NAVY, anchor="w")
         title.pack(fill="x")
-        tk.Label(band, text="1. Choisissez une pièce à gauche.  2. Cherchez la ligne dans le FEC (Ctrl+F : montant, date, "
-                 "tiers, PieceRef).  3. « Relier » (ou double-clic).  Rien n'est renommé avant « Renommer la sélection ».",
-                 font=(FONT, 9), fg="#FFF1E6", bg="#B54708", anchor="w").pack(fill="x")
-        btns = tk.Frame(win, bg=CARD, padx=14, pady=8, highlightthickness=1, highlightbackground="#E3E7EE")
+        tk.Label(band, text="1. Choisissez une pièce à gauche.   2. Cherchez la ligne dans le FEC (Ctrl+F : montant, date, "
+                 "tiers, PieceRef).   3. « Relier » (ou double-clic).   Rien n'est renommé avant « Renommer la sélection ».",
+                 font=F(9), fg=LABEL, bg=NAVY, anchor="w").pack(fill="x")
+        btns = tk.Frame(win, bg=NAVY, padx=14, pady=10, highlightthickness=1, highlightbackground=LINE)
         btns.pack(fill="x", side="bottom")
-        hint = tk.Label(win, text="", font=(FONT, 10, "bold"), fg="#1D4ED8", bg=BG, anchor="w", justify="left", padx=14)
+        hint = tk.Label(win, text="", font=F(10, "semi"), fg=TEAL, bg=BG, anchor="w", justify="left", padx=14)
         hint.pack(fill="x", side="bottom")
         pane = ttk.PanedWindow(win, orient="horizontal")
         pane.pack(fill="both", expand=True, padx=10, pady=8)
 
         # -- colonne 1 : pièces incertaines
         c1 = tk.Frame(pane, bg=BG)
-        tk.Label(c1, text="Pièces non certaines", font=(FONT, 10, "bold"), fg=TEXT, bg=BG, anchor="w").pack(fill="x")
+        tk.Label(c1, text=caps("Pièces non certaines"), font=F(8, "semi"), fg=LABEL, bg=BG, anchor="w").pack(fill="x")
         lt = ttk.Treeview(c1, columns=("f", "e"), show="headings", selectmode="browse")
-        lt.heading("f", text="Pièce")
-        lt.heading("e", text="État")
+        lt.heading("f", text="PIÈCE")
+        lt.heading("e", text="ÉTAT")
         lt.column("f", width=170, anchor="w")
         lt.column("e", width=150, anchor="w")
         for key in ("valide", "probable", "ambigu", "aucun", "certain"):
@@ -1988,9 +2189,9 @@ def gui_main(folder, diagnostic=False):
 
         # -- colonne 2 : aperçu
         c2 = tk.Frame(pane, bg=BG)
-        cur_lbl = tk.Label(c2, text="", font=(FONT, 9), fg=TEXT, bg=BG, anchor="w", justify="left", wraplength=400)
+        cur_lbl = tk.Label(c2, text="", font=F(9), fg=TEXT, bg=BG, anchor="w", justify="left", wraplength=400)
         cur_lbl.pack(fill="x")
-        img_lbl = tk.Label(c2, bg=CARD, bd=1, relief="solid")
+        img_lbl = tk.Label(c2, bg=CARD, bd=0, highlightthickness=1, highlightbackground=LINE)
         img_lbl.pack(anchor="n", pady=(4, 0))
         pane.add(c2, weight=1)
 
@@ -1998,14 +2199,14 @@ def gui_main(folder, diagnostic=False):
         c3 = tk.Frame(pane, bg=BG)
         sr = tk.Frame(c3, bg=BG)
         sr.pack(fill="x")
-        tk.Label(sr, text="Rechercher (Ctrl+F) :", font=(FONT, 9, "bold"), fg=TEXT, bg=BG).pack(side="left")
+        tk.Label(sr, text=caps("Rechercher") + "  (Ctrl+F)", font=F(8, "semi"), fg=TEAL, bg=BG).pack(side="left")
         qvar = tk.StringVar()
         qent = ttk.Entry(sr, textvariable=qvar, width=34)
         qent.pack(side="left", padx=6)
         ttk.Button(sr, text="Effacer", style="Ghost.TButton", command=lambda: (qvar.set(""), refresh_fec())).pack(side="left")
         fr = tk.Frame(c3, bg=BG)
         fr.pack(fill="x", pady=(4, 0))
-        tk.Label(fr, text="Journal :", font=(FONT, 9), fg=MUTED, bg=BG).pack(side="left")
+        tk.Label(fr, text="Journal :", font=F(9), fg=MUTED, bg=BG).pack(side="left")
         jvar = tk.StringVar(value="Tous")
         jcb = ttk.Combobox(fr, textvariable=jvar, width=8, state="readonly",
                            values=["Tous"] + sorted({e["JournalCode"] for e in entries}))
@@ -2016,7 +2217,7 @@ def gui_main(folder, diagnostic=False):
                         command=lambda: refresh_fec()).pack(side="left")
         ttk.Checkbutton(fr, text="Achats / ventes seulement", variable=av_var,
                         command=lambda: refresh_fec()).pack(side="left", padx=10)
-        count_lbl = tk.Label(fr, text="", font=(FONT, 9), fg=MUTED, bg=BG)
+        count_lbl = tk.Label(fr, text="", font=F(9), fg=MUTED, bg=BG)
         count_lbl.pack(side="right")
         cols = ("ref", "j", "num", "date", "tiers", "ttc", "mt", "dt", "nom", "lien")
         ft = ttk.Treeview(c3, columns=cols, show="headings", selectmode="browse")
@@ -2024,7 +2225,7 @@ def gui_main(folder, diagnostic=False):
                              ("date", "Date", 85, "center"), ("tiers", "Tiers / libellé", 200, "w"),
                              ("ttc", "TTC", 90, "e"), ("mt", "Montant", 70, "center"), ("dt", "Date", 50, "center"),
                              ("nom", "Nom", 55, "center"), ("lien", "Pièce liée", 150, "w")):
-            ft.heading(c, text=t)
+            ft.heading(c, text=t.upper())
             ft.column(c, width=w, anchor=anc, stretch=c in ("tiers", "lien"))
         ft.tag_configure("top", background=COLORS["certain"][0])
         ft.tag_configure("mid", background=COLORS["probable"][0])
@@ -2249,10 +2450,10 @@ def gui_main(folder, diagnostic=False):
         jcb.bind("<<ComboboxSelected>>", refresh_fec)
         for seq in ("<Control-f>", "<Control-F>"):
             win.bind(seq, focus_search)
-        ttk.Button(btns, text="Fermer", style="Ghost.TButton", command=win.destroy).pack(side="right")
-        ttk.Button(btns, text="Relier la pièce à cette ligne ✔", style="Primary.TButton", command=link).pack(side="right", padx=8)
-        ttk.Button(btns, text="Ignorer la pièce", style="Ghost.TButton", command=ignore).pack(side="right")
-        ttk.Button(btns, text="Ouvrir la pièce", style="Ghost.TButton",
+        ttk.Button(btns, text="Fermer", style="BarGhost.TButton", command=win.destroy).pack(side="right")
+        ttk.Button(btns, text="Relier la pièce à cette ligne ✔", style="BarPrimary.TButton", command=link).pack(side="right", padx=8)
+        ttk.Button(btns, text="Ignorer la pièce", style="BarGhost.TButton", command=ignore).pack(side="right")
+        ttk.Button(btns, text="Ouvrir la pièce", style="BarGhost.TButton",
                    command=lambda: rv["p"] and os.startfile(os.path.join(folder, rv["p"]["file"]))).pack(side="left")
         win.transient(root)
         start = next((k for k, p in enumerate(items) if p["file"] == start_file), 0) if start_file else 0

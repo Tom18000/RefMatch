@@ -5,7 +5,7 @@ RefMatch.exe = **lanceur** (launcher.c, compilé) + **moteur** (zip ajouté à l
 
 ## 1. Récupérer les composants (versions et empreintes : COMPOSANTS_ET_EMPREINTES.md)
 ```
-pip download --no-deps --platform win_amd64 --python-version 3.12 --only-binary=:all: \
+pip download --no-deps --platform win_amd64 --python-version 4.02 --only-binary=:all: \
   pypdf==7.4.1 pypdfium2==5.15.2 pillow==13.0.0 tesserocr==2.13.0 tkinter-embed==3.12.2
 curl -LO https://api.nuget.org/v3-flatcontainer/python/3.12.8/python.3.12.8.nupkg
 curl -LO https://raw.githubusercontent.com/tesseract-ocr/tessdata_best/main/fra.traineddata
